@@ -40,6 +40,15 @@ pub(crate) trait StorageSqlTransaction {
     fn for_each_text<F>(&self, sql: &str, values: &Self::Values, f: F) -> Result<(), Self::Error>
     where
         F: FnMut(String) -> Result<(), Self::Error>;
+    fn for_each_blob<F>(&self, sql: &str, values: &Self::Values, f: F) -> Result<(), Self::Error>
+    where
+        F: FnMut(Vec<u8>) -> Result<(), Self::Error>;
+    fn for_each_record<F>(&self, sql: &str, values: &Self::Values, f: F) -> Result<(), Self::Error>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>, Vec<u8>) -> Result<(), Self::Error>;
+    fn for_each_pair<F>(&self, sql: &str, values: &Self::Values, f: F) -> Result<(), Self::Error>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<(), Self::Error>;
 }
 
 pub(crate) fn bind_optional_text<T: StorageSqlTransaction>(
@@ -74,95 +83,170 @@ pub(crate) fn query_required_text<T: StorageSqlTransaction>(
         .ok_or_else(|| missing_row(context))
 }
 
+macro_rules! impl_sqlite_storage_transaction {
+    () => {
+        type Error = rusqlite::Error;
+        type Values = Vec<rusqlite::types::Value>;
+
+        fn new_values() -> Result<Self::Values, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn push_text(values: &mut Self::Values, value: &str) -> Result<(), Self::Error> {
+            values.push(rusqlite::types::Value::Text(value.to_owned()));
+            Ok(())
+        }
+
+        fn push_int(values: &mut Self::Values, value: i64) -> Result<(), Self::Error> {
+            values.push(rusqlite::types::Value::Integer(value));
+            Ok(())
+        }
+
+        fn push_blob(values: &mut Self::Values, value: &[u8]) -> Result<(), Self::Error> {
+            values.push(rusqlite::types::Value::Blob(value.to_vec()));
+            Ok(())
+        }
+
+        fn push_null(values: &mut Self::Values) -> Result<(), Self::Error> {
+            values.push(rusqlite::types::Value::Null);
+            Ok(())
+        }
+
+        fn value_count(values: &Self::Values) -> Result<usize, Self::Error> {
+            Ok(values.len())
+        }
+
+        fn execute(&self, sql: &str, values: &Self::Values) -> Result<(), Self::Error> {
+            rusqlite::Connection::execute(self, sql, rusqlite::params_from_iter(values.iter()))
+                .map(|_| ())
+        }
+
+        fn query_optional_i64(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+        ) -> Result<Option<i64>, Self::Error> {
+            self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
+                row.get(0)
+            })
+            .optional()
+        }
+
+        fn query_optional_text(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+        ) -> Result<Option<String>, Self::Error> {
+            self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
+                row.get(0)
+            })
+            .optional()
+        }
+
+        fn query_optional_blob(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+        ) -> Result<Option<Vec<u8>>, Self::Error> {
+            self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
+                row.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()
+            .map(Option::flatten)
+        }
+
+        fn for_each_text<F>(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+            mut f: F,
+        ) -> Result<(), Self::Error>
+        where
+            F: FnMut(String) -> Result<(), Self::Error>,
+        {
+            let mut stmt = self.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                f(row?)?;
+            }
+            Ok(())
+        }
+
+        fn for_each_blob<F>(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+            mut f: F,
+        ) -> Result<(), Self::Error>
+        where
+            F: FnMut(Vec<u8>) -> Result<(), Self::Error>,
+        {
+            let mut stmt = self.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+            for row in rows {
+                f(row?)?;
+            }
+            Ok(())
+        }
+
+        fn for_each_record<F>(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+            mut f: F,
+        ) -> Result<(), Self::Error>
+        where
+            F: FnMut(Vec<u8>, Vec<u8>, Vec<u8>) -> Result<(), Self::Error>,
+        {
+            let mut stmt = self.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (value, object_data_key, data) = row?;
+                f(value, object_data_key, data)?;
+            }
+            Ok(())
+        }
+
+        fn for_each_pair<F>(
+            &self,
+            sql: &str,
+            values: &Self::Values,
+            mut f: F,
+        ) -> Result<(), Self::Error>
+        where
+            F: FnMut(Vec<u8>, Vec<u8>) -> Result<(), Self::Error>,
+        {
+            let mut stmt = self.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (first, second) = row?;
+                f(first, second)?;
+            }
+            Ok(())
+        }
+    };
+}
+
+#[cfg(feature = "sqlite-backend")]
+impl StorageSqlTransaction for rusqlite::Connection {
+    impl_sqlite_storage_transaction!();
+}
+
 #[cfg(feature = "sqlite-backend")]
 impl<'a> StorageSqlTransaction for rusqlite::Transaction<'a> {
-    type Error = rusqlite::Error;
-    type Values = Vec<rusqlite::types::Value>;
-
-    fn new_values() -> Result<Self::Values, Self::Error> {
-        Ok(Vec::new())
-    }
-
-    fn push_text(values: &mut Self::Values, value: &str) -> Result<(), Self::Error> {
-        values.push(rusqlite::types::Value::Text(value.to_owned()));
-        Ok(())
-    }
-
-    fn push_int(values: &mut Self::Values, value: i64) -> Result<(), Self::Error> {
-        values.push(rusqlite::types::Value::Integer(value));
-        Ok(())
-    }
-
-    fn push_blob(values: &mut Self::Values, value: &[u8]) -> Result<(), Self::Error> {
-        values.push(rusqlite::types::Value::Blob(value.to_vec()));
-        Ok(())
-    }
-
-    fn push_null(values: &mut Self::Values) -> Result<(), Self::Error> {
-        values.push(rusqlite::types::Value::Null);
-        Ok(())
-    }
-
-    fn value_count(values: &Self::Values) -> Result<usize, Self::Error> {
-        Ok(values.len())
-    }
-
-    fn execute(&self, sql: &str, values: &Self::Values) -> Result<(), Self::Error> {
-        rusqlite::Connection::execute(self, sql, rusqlite::params_from_iter(values.iter()))
-            .map(|_| ())
-    }
-
-    fn query_optional_i64(
-        &self,
-        sql: &str,
-        values: &Self::Values,
-    ) -> Result<Option<i64>, Self::Error> {
-        self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
-            row.get(0)
-        })
-        .optional()
-    }
-
-    fn query_optional_text(
-        &self,
-        sql: &str,
-        values: &Self::Values,
-    ) -> Result<Option<String>, Self::Error> {
-        self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
-            row.get(0)
-        })
-        .optional()
-    }
-
-    fn query_optional_blob(
-        &self,
-        sql: &str,
-        values: &Self::Values,
-    ) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.query_row(sql, rusqlite::params_from_iter(values.iter()), |row| {
-            row.get(0)
-        })
-        .optional()
-    }
-
-    fn for_each_text<F>(
-        &self,
-        sql: &str,
-        values: &Self::Values,
-        mut f: F,
-    ) -> Result<(), Self::Error>
-    where
-        F: FnMut(String) -> Result<(), Self::Error>,
-    {
-        let mut stmt = self.prepare(sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            row.get::<_, String>(0)
-        })?;
-        for row in rows {
-            f(row?)?;
-        }
-        Ok(())
-    }
+    impl_sqlite_storage_transaction!();
 }
 use servo_url::ImmutableOrigin;
 use storage_traits::client_storage::{Mode, StorageIdentifier, StorageType};

@@ -21,12 +21,16 @@ use storage_traits::indexeddb::{
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::{
     IDBCursorDirection, IDBCursorMethods,
 };
+use crate::dom::bindings::codegen::Bindings::IDBIndexBinding::IDBIndexMethods;
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::IDBTransactionMode;
-use crate::dom::bindings::codegen::UnionTypes::IDBObjectStoreOrIDBIndex;
+use crate::dom::bindings::codegen::UnionTypes::{
+    IDBObjectStoreOrIDBIndex, IDBObjectStoreOrIDBIndexOrIDBCursor,
+};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::structuredclone;
+use crate::dom::bindings::weakref::MutableWeakRef;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
@@ -78,7 +82,7 @@ pub(crate) struct IDBCursor {
     key_only: bool,
 
     /// <https://w3c.github.io/IndexedDB/#cursor-request>
-    request: MutNullableDom<IDBRequest>,
+    request: MutableWeakRef<IDBRequest>,
 }
 
 impl IDBCursor {
@@ -105,7 +109,7 @@ impl IDBCursor {
             got_value: Cell::new(got_value),
             object_store_position: DomRefCell::new(None),
             key_only,
-            request: Default::default(),
+            request: MutableWeakRef::new(None),
         }
     }
 
@@ -183,6 +187,24 @@ impl IDBCursor {
         match &self.source {
             ObjectStoreOrIndex::ObjectStore(store) => store.as_rooted(),
             ObjectStoreOrIndex::Index(index) => index.object_store(),
+        }
+    }
+
+    fn source_union(&self) -> IDBObjectStoreOrIDBIndex {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(store) => {
+                IDBObjectStoreOrIDBIndex::IDBObjectStore(store.as_rooted())
+            },
+            ObjectStoreOrIndex::Index(index) => {
+                IDBObjectStoreOrIDBIndex::IDBIndex(index.as_rooted())
+            },
+        }
+    }
+
+    fn source_index_name(&self) -> Option<String> {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(_) => None,
+            ObjectStoreOrIndex::Index(index) => Some(index.Name().to_string()),
         }
     }
 
@@ -282,7 +304,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
     /// <https://w3c.github.io/IndexedDB/#dom-idbcursor-request>
     fn Request(&self) -> DomRoot<IDBRequest> {
         self.request
-            .get()
+            .root()
             .expect("IDBCursor.request should be set when cursor is opened")
     }
 
@@ -329,16 +351,14 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
-        // NOTE: According to the spec, execute_async should take the cursor's source
-        // (which may be an index). Using effective_object_store here is a temporary
-        // workaround until execute_async supports ObjectStoreOrIndex as source.
         IDBRequest::execute_async(
             cx,
-            &self.effective_object_store(),
+            &self.source_union(),
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: self.source_index_name(),
                 })
             },
             Some(request),
@@ -423,16 +443,14 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
-        // NOTE: According to the spec, execute_async should take the cursor's source
-        // (which may be an index). Using effective_object_store here is a temporary
-        // workaround until execute_async supports ObjectStoreOrIndex as source.
         IDBRequest::execute_async(
             cx,
-            &self.effective_object_store(),
+            &self.source_union(),
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: self.source_index_name(),
                 })
             },
             Some(request),
@@ -569,16 +587,14 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         };
 
         let range = self.range.clone();
-        // NOTE: According to the spec, execute_async should take the cursor's source
-        // (which may be an index). Using effective_object_store here is a temporary
-        // workaround until execute_async supports ObjectStoreOrIndex as source.
         IDBRequest::execute_async(
             cx,
-            &self.effective_object_store(),
+            &self.source_union(),
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: self.source_index_name(),
                 })
             },
             Some(request),
@@ -670,19 +686,27 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
         // this's effective object store, clone, this's effective key, and false.
         // Step 11. Return the result (an IDBRequest) of running asynchronously execute a request
         // with this and operation.
+        let index_entries =
+            effective_object_store.indexed_value_entries(cx, cloned_js_value.handle())?;
+        let request = IDBRequest::new_with_source(
+            cx,
+            &self.transaction,
+            IDBObjectStoreOrIDBIndexOrIDBCursor::IDBCursor(DomRoot::from_ref(self)),
+        );
         IDBRequest::execute_async(
             cx,
-            &effective_object_store,
+            &IDBObjectStoreOrIDBIndex::IDBObjectStore(effective_object_store.clone()),
             |callback| {
                 AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
                     callback,
                     key: self.effective_key(),
                     value: serialized_value,
                     should_overwrite: true,
+                    index_entries,
                     key_generator_current_number: None,
                 })
             },
-            None,
+            Some(request),
             None,
         )
     }
@@ -726,16 +750,21 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             Error::InvalidState(Some("Missing effective key on cursor".to_owned()))
         })?;
 
+        let request = IDBRequest::new_with_source(
+            cx,
+            &self.transaction,
+            IDBObjectStoreOrIDBIndexOrIDBCursor::IDBCursor(DomRoot::from_ref(self)),
+        );
         IDBRequest::execute_async(
             cx,
-            &effective_object_store,
+            &IDBObjectStoreOrIDBIndex::IDBObjectStore(effective_object_store),
             |callback| {
                 AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
                     callback,
                     key_range: IndexedDBKeyRange::only(effective_key),
                 })
             },
-            None,
+            Some(request),
             None,
         )
     }

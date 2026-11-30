@@ -240,6 +240,15 @@ pub(crate) struct OhosRdbTransaction {
     inner: Option<NonNull<OH_Rdb_Transaction>>,
 }
 
+// SAFETY: `OH_Rdb_Transaction` is a movable owned handle to a dedicated native
+// transaction/connection. The native transaction object is internally
+// synchronized (`transaction_impl.cpp`), and engine code never accesses the
+// same transaction concurrently: each logical transaction is serialized by
+// the IndexedDB engine's transaction map, with the handle moved to whichever
+// pool thread currently runs that transaction's batch. Commit/rollback take
+// exclusive ownership before invoking the native finalizer.
+unsafe impl Send for OhosRdbTransaction {}
+
 impl OhosRdbTransaction {
     /// # Safety
     ///
@@ -433,6 +442,78 @@ impl StorageSqlTransaction for OhosRdbTransaction {
                 });
             };
             f(value)?;
+        }
+
+        Ok(())
+    }
+
+    fn for_each_blob<F>(&self, sql: &str, values: &Self::Values, mut f: F) -> Result<()>
+    where
+        F: FnMut(Vec<u8>) -> std::result::Result<(), Self::Error>,
+    {
+        let mut cursor = OhosRdbTransaction::query_sql(self, sql, values)?;
+        while cursor.next_row()? {
+            let Some(value) = cursor.blob(0)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL blob column",
+                    code: -1,
+                });
+            };
+            f(value)?;
+        }
+
+        Ok(())
+    }
+
+    fn for_each_record<F>(&self, sql: &str, values: &Self::Values, mut f: F) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>, Vec<u8>) -> std::result::Result<(), Self::Error>,
+    {
+        let mut cursor = OhosRdbTransaction::query_sql(self, sql, values)?;
+        while cursor.next_row()? {
+            let Some(value) = cursor.blob(0)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL index value",
+                    code: -1,
+                });
+            };
+            let Some(object_data_key) = cursor.blob(1)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL object data key",
+                    code: -1,
+                });
+            };
+            let Some(data) = cursor.blob(2)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL object data",
+                    code: -1,
+                });
+            };
+            f(value, object_data_key, data)?;
+        }
+
+        Ok(())
+    }
+
+    fn for_each_pair<F>(&self, sql: &str, values: &Self::Values, mut f: F) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> std::result::Result<(), Self::Error>,
+    {
+        let mut cursor = OhosRdbTransaction::query_sql(self, sql, values)?;
+        while cursor.next_row()? {
+            let Some(first) = cursor.blob(0)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL first blob column",
+                    code: -1,
+                });
+            };
+            let Some(second) = cursor.blob(1)? else {
+                return Err(OhosRdbError::Api {
+                    context: "OHOS RDB NULL second blob column",
+                    code: -1,
+                });
+            };
+            f(first, second)?;
         }
 
         Ok(())

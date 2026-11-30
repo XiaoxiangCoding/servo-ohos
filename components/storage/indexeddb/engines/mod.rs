@@ -16,7 +16,7 @@ mod ohos_rdb;
 #[path = "sqlite/encoding.rs"]
 pub(crate) mod encoding;
 
-#[cfg(ohos_rdb)]
+#[cfg(any(feature = "sqlite-backend", ohos_rdb))]
 pub(crate) mod shared;
 
 #[cfg(feature = "sqlite-backend")]
@@ -47,6 +47,9 @@ pub struct KvsOperation {
 
 #[derive(MallocSizeOf)]
 pub struct KvsTransaction {
+    /// Stable identifier for the logical IndexedDB transaction. All batches
+    /// belonging to one transaction share this id.
+    pub id: u64,
     // Mode could be used by a more optimal implementation of transactions
     // that has different allocated threadpools for reading and writing
     pub mode: IndexedDBTxnMode,
@@ -69,11 +72,20 @@ pub trait KvsEngine: MallocSizeOf {
     #[allow(dead_code)]
     fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
+    /// Executes one batch of a logical transaction. The engine keeps any
+    /// native transaction state keyed by `transaction.id` until
+    /// [`Self::commit_transaction`] or [`Self::abort_transaction`] is called.
     fn process_transaction(
         &self,
         transaction: KvsTransaction,
         on_complete: Box<dyn FnOnce() + Send + 'static>,
     );
+
+    /// Commits all batches previously executed for `transaction`.
+    fn commit_transaction(&self, transaction: u64) -> Result<(), Self::Error>;
+
+    /// Rolls back all batches previously executed for `transaction`.
+    fn abort_transaction(&self, transaction: u64) -> Result<(), Self::Error>;
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
     fn set_key_generator_current_number(

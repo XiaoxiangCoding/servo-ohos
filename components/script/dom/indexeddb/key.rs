@@ -14,8 +14,8 @@ use js::jsapi::{
 };
 use js::jsval::{DoubleValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
-    GetArrayLength, IsArrayObject, JS_HasOwnPropertyById, JS_IndexToId, JS_IsIdentifier,
-    NewDateObject, ObjectIsDate, SameValue,
+    GetArrayLength, IsArrayObject, JS_ClearPendingException, JS_HasOwnPropertyById, JS_IndexToId,
+    JS_IsIdentifier, NewDateObject, ObjectIsDate, SameValue,
 };
 use js::rust::{HandleValue, MutableHandleValue};
 use js::typedarray::{ArrayBuffer, ArrayBufferU8, ArrayBufferView};
@@ -203,14 +203,17 @@ pub(crate) fn is_valid_key_path(
 
 pub(crate) enum ConversionResult {
     Valid(IndexedDBKeyType),
-    Invalid,
+    InvalidValue,
+    InvalidType,
 }
 
 impl ConversionResult {
     pub fn into_result(self) -> Result<IndexedDBKeyType, Error> {
         match self {
             ConversionResult::Valid(key) => Ok(key),
-            ConversionResult::Invalid => Err(Error::Data(None)),
+            ConversionResult::InvalidValue | ConversionResult::InvalidType => Err(Error::Data(
+                Some("The given value is not a valid key".to_owned()),
+            )),
         }
     }
 }
@@ -232,7 +235,7 @@ pub fn convert_value_to_key(
             return Err(Error::JSFailed);
         }
         if same {
-            return Ok(ConversionResult::Invalid);
+            return Ok(ConversionResult::InvalidValue);
         }
     }
 
@@ -242,7 +245,7 @@ pub fn convert_value_to_key(
     if input.is_number() {
         // 3.1. If input is NaN then return "invalid value".
         if input.to_number().is_nan() {
-            return Ok(ConversionResult::Invalid);
+            return Ok(ConversionResult::InvalidValue);
         }
         // 3.2. Otherwise, return a new key with type number and value input.
         return Ok(ConversionResult::Valid(IndexedDBKeyType::Number(
@@ -275,7 +278,7 @@ pub fn convert_value_to_key(
                 }
                 // 3.2. If ms is NaN then return "invalid value".
                 if ms.is_nan() {
-                    return Ok(ConversionResult::Invalid);
+                    return Ok(ConversionResult::InvalidValue);
                 }
                 // 3.3. Otherwise, return a new key with type date and value ms.
                 return Ok(ConversionResult::Valid(IndexedDBKeyType::Date(ms)));
@@ -300,7 +303,7 @@ pub fn convert_value_to_key(
                 };
                 // 3.1. If input is detached then return "invalid value".
                 if is_detached {
-                    return Ok(ConversionResult::Invalid);
+                    return Ok(ConversionResult::InvalidValue);
                 }
                 // 3.2. Let bytes be the result of getting a copy of the bytes held
                 // by the buffer source input.
@@ -347,7 +350,7 @@ pub fn convert_value_to_key(
                     }
                     // 3.5.2. If hop is false, return "invalid value".
                     if !hop {
-                        return Ok(ConversionResult::Invalid);
+                        return Ok(ConversionResult::InvalidValue);
                     }
                     // 3.5.3. Let entry be ? Get(input, index).
                     rooted!(&in(cx) let mut entry = UndefinedValue());
@@ -362,7 +365,9 @@ pub fn convert_value_to_key(
                         ConversionResult::Valid(key) => key,
                         // 3.5.6. If key is "invalid value" or "invalid type"
                         //        abort these steps and return "invalid value".
-                        ConversionResult::Invalid => return Ok(ConversionResult::Invalid),
+                        ConversionResult::InvalidValue | ConversionResult::InvalidType => {
+                            return Ok(ConversionResult::InvalidValue);
+                        },
                     };
                     // 3.5.7. Append key to keys.
                     keys.push(key);
@@ -376,7 +381,7 @@ pub fn convert_value_to_key(
     }
 
     // Otherwise, return "invalid type".
-    Ok(ConversionResult::Invalid)
+    Ok(ConversionResult::InvalidType)
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-key-range>
@@ -395,7 +400,9 @@ pub fn convert_value_to_key_range(
     // disallowed flag is set, or return an unbounded key range otherwise.
     if input.get().is_undefined() || input.get().is_null() {
         if null_disallowed.is_some_and(|flag| flag) {
-            return Err(Error::Data(None));
+            return Err(Error::Data(Some(
+                "A null key is not allowed here".to_owned(),
+            )));
         } else {
             return Ok(IndexedDBKeyRange {
                 lower: None,
@@ -426,6 +433,7 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
+        BackendError::Constraint => Error::Constraint(None),
         other => Error::Operation(Some(format!("IndexedDB open failed: {other:?}"))),
     }
 }
@@ -786,6 +794,7 @@ pub(crate) fn inject_key_into_value(
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#extract-a-key-from-a-value-using-a-key-path>
+#[expect(unsafe_code)]
 pub(crate) fn extract_key(
     cx: &mut JSContext,
     value: HandleValue,
@@ -807,13 +816,63 @@ pub(crate) fn extract_key(
     // multiEntry key with r otherwise. Rethrow any exceptions.
     let key = match multi_entry {
         Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
+            let mut is_array = false;
+            if unsafe { !IsArrayObject(cx, r.handle(), &mut is_array) } {
+                return Err(Error::JSFailed);
+            }
+            if is_array {
+                rooted!(&in(cx) let object = r.to_object());
+                let mut len = 0;
+                if unsafe { !GetArrayLength(cx, object.handle(), &mut len) } {
+                    return Err(Error::JSFailed);
+                }
+                let seen = vec![r.handle()];
+                let mut keys = Vec::new();
+                for index in 0..len {
+                    rooted!(&in(cx) let mut item = UndefinedValue());
+                    let index_property = CString::new(index.to_string())
+                        .expect("Array index is always a valid CString");
+                    if get_property_jsval(
+                        cx,
+                        object.handle(),
+                        index_property.as_c_str(),
+                        item.handle_mut(),
+                    )
+                    .is_err()
+                    {
+                        // An abrupt completion from getting an array element is ignored.
+                        unsafe { JS_ClearPendingException(cx) };
+                        continue;
+                    }
+                    match convert_value_to_key(cx, item.handle(), Some(seen.clone())) {
+                        Ok(ConversionResult::Valid(key)) if !keys.contains(&key) => keys.push(key),
+                        Ok(
+                            ConversionResult::Valid(_) |
+                            ConversionResult::InvalidValue |
+                            ConversionResult::InvalidType,
+                        ) => {},
+                        Err(_) => {
+                            // An abrupt completion while converting an element is ignored.
+                            unsafe { JS_ClearPendingException(cx) };
+                        },
+                    }
+                }
+                IndexedDBKeyType::Array(keys)
+            } else {
+                match convert_value_to_key(cx, r.handle(), None)? {
+                    ConversionResult::Valid(key) => IndexedDBKeyType::Array(vec![key]),
+                    ConversionResult::InvalidValue | ConversionResult::InvalidType => {
+                        return Ok(ExtractionResult::Invalid);
+                    },
+                }
+            }
         },
         _ => match convert_value_to_key(cx, r.handle(), None)? {
             ConversionResult::Valid(key) => key,
             // Step 4. If key is invalid, return invalid.
-            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
+            ConversionResult::InvalidValue | ConversionResult::InvalidType => {
+                return Ok(ExtractionResult::Invalid);
+            },
         },
     };
 

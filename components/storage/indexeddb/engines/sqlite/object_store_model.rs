@@ -30,7 +30,7 @@ impl TryFrom<&Row<'_>> for Model {
         Ok(Self {
             id: value.get(0)?,
             name: value.get(1)?,
-            key_path: value.get(2)?,
+            key_path: value.get::<_, Option<Vec<u8>>>(2)?,
             auto_increment: value.get(3)?,
         })
     }

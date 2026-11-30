@@ -32,6 +32,8 @@ pub enum BackendError {
     StoreNotFound,
     /// The storage quota was exceeded
     QuotaExceeded,
+    /// A unique index constraint was violated.
+    Constraint,
     /// The transaction was aborted
     Abort,
 
@@ -50,6 +52,7 @@ impl Display for BackendError {
             BackendError::DbNotFound => write!(f, "DbNotFound"),
             BackendError::StoreNotFound => write!(f, "StoreNotFound"),
             BackendError::QuotaExceeded => write!(f, "QuotaExceeded"),
+            BackendError::Constraint => write!(f, "Constraint"),
             BackendError::Abort => write!(f, "Abort"),
             BackendError::DbErr(err) => write!(f, "{err}"),
         }
@@ -259,6 +262,39 @@ pub struct IndexedDBRecord {
     pub value: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct IndexedDBGetAllRecord {
+    pub key: IndexedDBKeyType,
+    pub primary_key: IndexedDBKeyType,
+    pub value: Vec<u8>,
+}
+
+/// The result shape requested by a get-all operation. `getAll()` returns
+/// values, `getAllKeys()` returns primary keys, and `getAllRecords()` returns
+/// complete records.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum IndexedDBGetAllResult {
+    Values(Vec<Vec<u8>>),
+    Keys(Vec<IndexedDBKeyType>),
+    Records(Vec<IndexedDBGetAllRecord>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum IndexedDBGetAllResultKind {
+    Values,
+    Keys,
+    Records,
+}
+
+/// The result ordering for get-all requests.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum IndexedDBGetAllDirection {
+    Next,
+    NextUnique,
+    Prev,
+    PrevUnique,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBIndex {
     pub name: String,
@@ -280,6 +316,24 @@ pub struct IndexedDBObjectStore {
 pub enum PutItemResult {
     Key(IndexedDBKeyType),
     CannotOverwrite,
+    Constraint,
+}
+
+/// Index entries extracted from an object store value by script and persisted
+/// with the corresponding object store record.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexedDBIndexEntry {
+    pub index_name: String,
+    pub keys: Vec<IndexedDBKeyType>,
+}
+
+/// Index keys extracted by script for a record that already existed when
+/// `createIndex()` was called.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexedDBIndexBackfillEntry {
+    /// Primary key of the existing object-store record.
+    pub object_data_key: IndexedDBKeyType,
+    pub keys: Vec<IndexedDBKeyType>,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -288,30 +342,51 @@ pub enum AsyncReadOnlyOperation {
     GetKey {
         callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     GetItem {
         callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 
     GetAllKeys {
         callback: GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        index_name: Option<String>,
     },
     GetAllItems {
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        index_name: Option<String>,
+    },
+    /// Returns records matching a get-all request.
+    ///
+    /// `index_name` selects whether records are read from an index or their
+    /// object store. The `createIndex()` backfill path uses this operation
+    /// with no index and `primary_key_is_key` set so the returned key is the
+    /// object-store key rather than an index key.
+    GetAllRecords {
+        callback: GenericCallback<BackendResult<IndexedDBGetAllResult>>,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        index_name: Option<String>,
+        direction: IndexedDBGetAllDirection,
+        primary_key_is_key: bool,
+        result_kind: IndexedDBGetAllResultKind,
     },
 
     Count {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 }
 
@@ -322,6 +397,7 @@ impl AsyncReadOnlyOperation {
             Self::GetItem { callback, .. } => callback.send(Err(error)),
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
+            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
             Self::Count { callback, .. } => callback.send(Err(error)),
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };
@@ -336,6 +412,7 @@ pub enum AsyncReadWriteOperation {
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
         should_overwrite: bool,
+        index_entries: Vec<IndexedDBIndexEntry>,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
     },
@@ -368,6 +445,11 @@ pub enum AsyncSchemaOperation {
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
+        /// Index keys for records that already existed when the index was
+        /// created. The script side extracts these while it still has the
+        /// structured-clone value; the backend writes them atomically with the
+        /// index metadata.
+        entries: Vec<IndexedDBIndexBackfillEntry>,
     },
     /// Rename an index
     RenameIndex {
@@ -395,12 +477,10 @@ pub enum AsyncSchemaOperation {
 impl AsyncSchemaOperation {
     pub fn notify_error(&self, error: BackendError) {
         match self {
-            AsyncSchemaOperation::CreateIndex { .. } |
-            AsyncSchemaOperation::RenameIndex { .. } |
-            AsyncSchemaOperation::DeleteIndex { .. } => {},
-            AsyncSchemaOperation::CreateObjectStore { callback, .. } => {
-                let _ = callback.send(error);
-            },
+            AsyncSchemaOperation::CreateIndex { callback, .. } |
+            AsyncSchemaOperation::RenameIndex { callback, .. } |
+            AsyncSchemaOperation::DeleteIndex { callback, .. } |
+            AsyncSchemaOperation::CreateObjectStore { callback, .. } |
             AsyncSchemaOperation::DeleteObjectStore { callback, .. } => {
                 let _ = callback.send(error);
             },
@@ -431,6 +511,7 @@ impl AsyncOperation {
 pub enum CreateObjectResult {
     Created,
     AlreadyExists,
+    Constraint,
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -468,14 +549,14 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
     Blocked {
         name: String,
         id: Uuid,
-        version: u64,
+        version: Option<u64>,
         old_version: u64,
     },
     /// A backend error related to the database occurred.
@@ -525,6 +606,20 @@ pub enum SyncOperation {
         String, // Database
         String, // Store
     ),
+    /// Get all records from an object store by appending a read to the end of
+    /// the transaction's request queue. The reply is sent after all earlier
+    /// requests in the transaction have run.
+    ///
+    /// `createIndex()` needs these while the upgrade transaction is still
+    /// active in script, so that it can extract the new index's keys from
+    /// values that already exist before the index metadata is committed.
+    GetTransactionObjectStoreRecords(
+        GenericCallback<BackendResult<IndexedDBGetAllResult>>,
+        ImmutableOrigin,
+        String, // Database
+        u64,    // Transaction serial number
+        String, // Store
+    ),
     /// Commits changes of a transaction to the database
     Commit(
         GenericCallback<TxnCompleteMsg>,
@@ -563,6 +658,7 @@ pub enum SyncOperation {
         sender: GenericSender<BackendResult<u64>>,
         origin: ImmutableOrigin,
         db_name: String,
+        connection_id: Option<Uuid>,
         mode: IndexedDBTxnMode,
         scope: Vec<String>,
     },
@@ -602,6 +698,7 @@ pub enum SyncOperation {
     /// Deletes the database
     DeleteDatabase(
         GenericCallback<BackendResult<u64>>,
+        GenericCallback<ConnectionMsg>,
         ImmutableOrigin,
         // Database name.
         String,
@@ -629,6 +726,7 @@ pub enum SyncOperation {
         name: String,
         old_version: u64,
         origin: ImmutableOrigin,
+        from_connection: Option<Uuid>,
     },
 
     /// Send a reply when done cleaning up thread resources and then shut it down

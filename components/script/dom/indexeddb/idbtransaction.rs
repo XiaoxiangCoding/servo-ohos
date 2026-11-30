@@ -20,6 +20,7 @@ use storage_traits::indexeddb::{
     TxnCompleteMsg,
 };
 use stylo_atoms::Atom;
+use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::DOMStringListBinding::DOMStringListMethods;
 use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::{
@@ -35,6 +36,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::domexception::DOMException;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -56,7 +58,7 @@ pub struct IDBTransaction {
 
     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
-    requests: DomRefCell<Vec<Dom<IDBRequest>>>,
+    requests: DomRefCell<Vec<WeakRef<IDBRequest>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
     active: Cell<bool>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-finish
@@ -142,8 +144,13 @@ impl IDBTransaction {
         durability: IDBTransactionDurability,
         scope: &DOMStringList,
     ) -> DomRoot<IDBTransaction> {
-        let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
+        let serial_number = IDBTransaction::create_transaction(
+            global,
+            connection.get_name(),
+            connection.get_id(),
+            mode,
+            scope,
+        );
         IDBTransaction::new_with_serial(
             cx,
             global,
@@ -180,6 +187,7 @@ impl IDBTransaction {
     fn create_transaction(
         global: &GlobalScope,
         db_name: DOMString,
+        connection_id: Uuid,
         mode: IDBTransactionMode,
         scope: &DOMStringList,
     ) -> u64 {
@@ -200,6 +208,7 @@ impl IDBTransaction {
                 sender,
                 origin: global.origin().immutable().clone(),
                 db_name: String::from(db_name),
+                connection_id: Some(connection_id),
                 mode: backend_mode,
                 scope,
             }))
@@ -460,7 +469,7 @@ impl IDBTransaction {
     }
 
     pub fn add_request(&self, request: &IDBRequest) {
-        self.requests.borrow_mut().push(Dom::from_ref(request));
+        self.requests.borrow_mut().push(WeakRef::new(request));
         // Increase the number of outstanding requests so that we can detect when
         // the transaction is allowed to finish.
         self.pending_request_count

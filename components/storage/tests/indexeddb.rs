@@ -18,9 +18,10 @@ use storage_traits::StorageThreads;
 use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, BackendResult, ConnectionMsg, IndexedDBKeyRange, IndexedDBKeyType,
-    IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, PutItemResult,
-    SyncOperation, TxnCompleteMsg,
+    BackendError, BackendResult, ConnectionMsg, IndexedDBGetAllDirection, IndexedDBGetAllResult,
+    IndexedDBGetAllResultKind, IndexedDBIndexBackfillEntry, IndexedDBIndexEntry, IndexedDBKeyRange,
+    IndexedDBKeyType, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
+    PutItemResult, SyncOperation, TxnCompleteMsg,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -168,6 +169,15 @@ fn open_database(
     db_name: &str,
     version: Option<u64>,
 ) -> mpsc::Receiver<Option<ConnectionMsg>> {
+    open_database_with_id(ctx, db_name, version, Uuid::new_v4()).1
+}
+
+fn open_database_with_id(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    version: Option<u64>,
+    id: Uuid,
+) -> (Uuid, mpsc::Receiver<Option<ConnectionMsg>>) {
     let (sender, receiver) = make_profile_callback();
     GenericSend::send(
         &ctx.private_threads,
@@ -176,12 +186,12 @@ fn open_database(
             ctx.origin.clone(),
             db_name.to_string(),
             version,
-            Uuid::new_v4(),
+            id,
             ctx.proxy_map.clone(),
         )),
     )
     .unwrap();
-    receiver
+    (id, receiver)
 }
 
 /// Schema operations run through the versionchange transaction, exactly like
@@ -252,6 +262,36 @@ fn create_index(
             key_path,
             unique,
             multi_entry,
+            entries: Vec::new(),
+        },
+    );
+    receiver
+}
+
+fn create_index_with_entries(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    transaction: u64,
+    index_name: &str,
+    key_path: KeyPath,
+    unique: bool,
+    multi_entry: bool,
+    entries: Vec<IndexedDBIndexBackfillEntry>,
+) -> mpsc::Receiver<Option<BackendError>> {
+    let (callback, receiver) = make_profile_callback();
+    send_schema_operation(
+        ctx,
+        db_name,
+        store_name,
+        transaction,
+        AsyncSchemaOperation::CreateIndex {
+            callback,
+            index_name: index_name.to_string(),
+            key_path,
+            unique,
+            multi_entry,
+            entries,
         },
     );
     receiver
@@ -304,6 +344,16 @@ fn create_transaction(
     mode: IndexedDBTxnMode,
     scope: Vec<String>,
 ) -> u64 {
+    create_transaction_for_connection(ctx, db_name, None, mode, scope)
+}
+
+fn create_transaction_for_connection(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    connection_id: Option<Uuid>,
+    mode: IndexedDBTxnMode,
+    scope: Vec<String>,
+) -> u64 {
     let (sender, receiver) = generic_channel::channel().unwrap();
     GenericSend::send(
         &ctx.private_threads,
@@ -311,6 +361,7 @@ fn create_transaction(
             sender,
             origin: ctx.origin.clone(),
             db_name: db_name.to_string(),
+            connection_id,
             mode,
             scope,
         }),
@@ -371,6 +422,105 @@ fn close_database(ctx: &IndexedDbTestContext, id: Uuid, db_name: &str) {
         )),
     )
     .unwrap();
+}
+
+fn delete_database(
+    ctx: &IndexedDbTestContext,
+    id: Uuid,
+    db_name: &str,
+) -> (
+    mpsc::Receiver<Option<BackendResult<u64>>>,
+    mpsc::Receiver<Option<ConnectionMsg>>,
+) {
+    let (sender, receiver) = make_profile_callback();
+    let (event_sender, event_receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Sync(SyncOperation::DeleteDatabase(
+            sender,
+            event_sender,
+            ctx.origin.clone(),
+            db_name.to_string(),
+            ctx.proxy_map.clone(),
+            id,
+        )),
+    )
+    .unwrap();
+    (receiver, event_receiver)
+}
+
+fn notify_end_of_version_change(
+    ctx: &IndexedDbTestContext,
+    id: Uuid,
+    db_name: &str,
+    old_version: u64,
+    from_connection: Uuid,
+) {
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Sync(SyncOperation::NotifyEndOfVersionChange {
+            id,
+            name: db_name.to_string(),
+            old_version,
+            origin: ctx.origin.clone(),
+            from_connection: Some(from_connection),
+        }),
+    )
+    .unwrap();
+}
+
+fn recv_event_timeout(
+    receiver: &mpsc::Receiver<Option<ConnectionMsg>>,
+    what: &str,
+) -> ConnectionMsg {
+    recv_callback_timeout(receiver, what)
+}
+
+fn recv_lifecycle_event(
+    receiver: &mpsc::Receiver<Option<ConnectionMsg>>,
+    what: &str,
+) -> ConnectionMsg {
+    loop {
+        match recv_event_timeout(receiver, what) {
+            ConnectionMsg::TxnMaybeCommit { .. } => continue,
+            event => return event,
+        }
+    }
+}
+
+fn expect_no_event(receiver: &mpsc::Receiver<Option<ConnectionMsg>>, what: &str) {
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
+        "unexpected event while {what}"
+    );
+}
+
+fn expect_no_delete_result(receiver: &mpsc::Receiver<Option<BackendResult<u64>>>, what: &str) {
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
+        "unexpected delete result while {what}"
+    );
+}
+
+fn open_database_with_initial_store(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+) -> (Uuid, mpsc::Receiver<Option<ConnectionMsg>>) {
+    let receiver = open_database(ctx, db_name, Some(1));
+    loop {
+        match recv_callback_timeout(&receiver, "initial database open reply") {
+            ConnectionMsg::Upgrade { transaction, .. } => {
+                create_object_store(ctx, db_name, store_name, transaction, None, false);
+                commit_upgrade_transaction(ctx, db_name, transaction);
+            },
+            ConnectionMsg::Connection { id, upgraded, .. } => {
+                assert!(upgraded);
+                return (id, receiver);
+            },
+            other => panic!("unexpected initial database open message: {other:?}"),
+        }
+    }
 }
 
 fn finish_upgrade_transaction(
@@ -452,6 +602,41 @@ fn put_item_request(
                 key,
                 value,
                 should_overwrite,
+                index_entries: Vec::new(),
+                key_generator_current_number: None,
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn put_item_with_indexes_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    txn: u64,
+    request_id: u64,
+    key: IndexedDBKeyType,
+    value: Vec<u8>,
+    index_entries: Vec<IndexedDBIndexEntry>,
+) -> mpsc::Receiver<Option<BackendResult<PutItemResult>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readwrite,
+            AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                callback: sender,
+                key: Some(key),
+                value,
+                should_overwrite: true,
+                index_entries,
                 key_generator_current_number: None,
             }),
         ),
@@ -482,6 +667,168 @@ fn get_all_keys_request(
                 callback: sender,
                 key_range,
                 count: None,
+                index_name: None,
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn get_all_keys_for_index_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    txn: u64,
+    key_range: IndexedDBKeyRange,
+    request_id: u64,
+) -> mpsc::Receiver<Option<BackendResult<Vec<IndexedDBKeyType>>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readonly,
+            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
+                callback: sender,
+                key_range,
+                count: None,
+                index_name: Some(index_name.to_string()),
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn get_all_items_for_index_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    txn: u64,
+    key_range: IndexedDBKeyRange,
+    request_id: u64,
+) -> mpsc::Receiver<Option<BackendResult<Vec<Vec<u8>>>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readonly,
+            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                callback: sender,
+                key_range,
+                count: None,
+                index_name: Some(index_name.to_string()),
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn get_all_records_for_index_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    txn: u64,
+    key_range: IndexedDBKeyRange,
+    direction: IndexedDBGetAllDirection,
+    count: Option<u32>,
+    request_id: u64,
+) -> mpsc::Receiver<Option<BackendResult<IndexedDBGetAllResult>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readonly,
+            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                callback: sender,
+                key_range,
+                count,
+                index_name: Some(index_name.to_string()),
+                direction,
+                primary_key_is_key: false,
+                result_kind: IndexedDBGetAllResultKind::Records,
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn get_all_keys_records_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    txn: u64,
+    request_id: u64,
+) -> mpsc::Receiver<Option<BackendResult<IndexedDBGetAllResult>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readonly,
+            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                callback: sender,
+                key_range: IndexedDBKeyRange::default(),
+                count: None,
+                index_name: Some(index_name.to_string()),
+                direction: IndexedDBGetAllDirection::Next,
+                primary_key_is_key: false,
+                result_kind: IndexedDBGetAllResultKind::Keys,
+            }),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
+fn count_index_request(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    txn: u64,
+    key_range: IndexedDBKeyRange,
+    request_id: u64,
+) -> mpsc::Receiver<Option<BackendResult<u64>>> {
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readonly,
+            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
+                callback: sender,
+                key_range,
+                index_name: Some(index_name.to_string()),
             }),
         ),
     )
@@ -510,6 +857,7 @@ fn get_item(
             AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                 callback: sender,
                 key_range: IndexedDBKeyRange::only(key),
+                index_name: None,
             }),
         ),
     )
@@ -573,11 +921,58 @@ fn remove_item_request(
     receiver
 }
 
+fn clear_items(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    txn: u64,
+) -> mpsc::Receiver<Option<BackendResult<()>>> {
+    let request_id = 1;
+    let (sender, receiver) = make_profile_callback();
+    GenericSend::send(
+        &ctx.private_threads,
+        IndexedDBThreadMsg::Async(
+            ctx.origin.clone(),
+            db_name.to_string(),
+            store_name.to_string(),
+            txn,
+            request_id,
+            IndexedDBTxnMode::Readwrite,
+            AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(sender)),
+        ),
+    )
+    .unwrap();
+    receiver
+}
+
 fn expect_upgrade_and_initialize_database(
     ctx: &IndexedDbTestContext,
     db_name: &str,
     store_name: &str,
     index_name: &str,
+    store_key_path: Option<KeyPath>,
+) -> Uuid {
+    expect_upgrade_and_initialize_database_with_index(
+        ctx,
+        db_name,
+        store_name,
+        index_name,
+        KeyPath::String("author".to_string()),
+        false,
+        false,
+        store_key_path,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn expect_upgrade_and_initialize_database_with_index(
+    ctx: &IndexedDbTestContext,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    index_key_path: KeyPath,
+    unique: bool,
+    multi_entry: bool,
     store_key_path: Option<KeyPath>,
 ) -> Uuid {
     let receiver = open_database(ctx, db_name, Some(1));
@@ -611,9 +1006,9 @@ fn expect_upgrade_and_initialize_database(
                     store_name,
                     transaction,
                     index_name,
-                    KeyPath::String("author".to_string()),
-                    false,
-                    false,
+                    index_key_path.clone(),
+                    unique,
+                    multi_entry,
                 );
                 commit_upgrade_transaction(ctx, db_name, transaction);
             },
@@ -1453,5 +1848,1313 @@ fn test_indexeddb_batch_commit_failure_surfaces_an_error() {
     finish_transaction(&ctx, db_name, txn);
 
     close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_index_reads_sort_and_update_with_record_changes() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-index-reads";
+    let store_name = "books";
+    let index_name = "by_author";
+    let connection_id = expect_upgrade_and_initialize_database(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        Some(KeyPath::String("id".to_string())),
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    for (request_id, key, author, value) in [
+        (1, "book-b", "Zoe", b"book-b".to_vec()),
+        (2, "book-a", "Alice", b"book-a".to_vec()),
+        (3, "book-c", "Alice", b"book-c".to_vec()),
+    ] {
+        let put = put_item_with_indexes_request(
+            &ctx,
+            db_name,
+            store_name,
+            txn,
+            request_id,
+            IndexedDBKeyType::String(key.to_string()),
+            value,
+            vec![IndexedDBIndexEntry {
+                index_name: index_name.to_string(),
+                keys: vec![IndexedDBKeyType::String(author.to_string())],
+            }],
+        );
+        let result = recv_callback_timeout(&put, "index seed put reply");
+        assert!(result.is_ok(), "seed request {request_id} should succeed");
+        mark_request_handled(&ctx, db_name, txn, request_id);
+    }
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&commit_result, "index seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let get_all_keys = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                1,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::default(),
+                    count: None,
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let get_all_items = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                2,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::default(),
+                    count: None,
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let get_key = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                3,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::only(IndexedDBKeyType::String(
+                        "Alice".to_string(),
+                    )),
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let get_item = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                4,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::only(IndexedDBKeyType::String(
+                        "Alice".to_string(),
+                    )),
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let count = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                5,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::default(),
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let keys = recv_callback_timeout(&get_all_keys, "index getAllKeys reply")
+        .expect("index getAllKeys should succeed");
+    let items = recv_callback_timeout(&get_all_items, "index getAll reply")
+        .expect("index getAll should succeed");
+    let key =
+        recv_callback_timeout(&get_key, "index getKey reply").expect("index getKey should succeed");
+    let item =
+        recv_callback_timeout(&get_item, "index get reply").expect("index get should succeed");
+    let count =
+        recv_callback_timeout(&count, "index count reply").expect("index count should succeed");
+    for request_id in 1..=5 {
+        mark_request_handled(&ctx, db_name, txn, request_id);
+    }
+    assert!(
+        recv_callback_timeout(&commit_result, "index read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(
+        keys,
+        vec![
+            IndexedDBKeyType::String("book-a".to_string()),
+            IndexedDBKeyType::String("book-c".to_string()),
+            IndexedDBKeyType::String("book-b".to_string()),
+        ]
+    );
+    assert_eq!(
+        items,
+        vec![b"book-a".to_vec(), b"book-c".to_vec(), b"book-b".to_vec()]
+    );
+    assert_eq!(key, Some(IndexedDBKeyType::String("book-a".to_string())));
+    assert_eq!(item, Some(b"book-a".to_vec()));
+    assert_eq!(count, 3);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let remove = remove_item(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        IndexedDBKeyType::String("book-a".to_string()),
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    recv_callback_timeout(&remove, "index delete reply").expect("index delete should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "index delete commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let count = {
+        let (sender, receiver) = make_profile_callback();
+        GenericSend::send(
+            &ctx.private_threads,
+            IndexedDBThreadMsg::Async(
+                ctx.origin.clone(),
+                db_name.to_string(),
+                store_name.to_string(),
+                txn,
+                1,
+                IndexedDBTxnMode::Readonly,
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
+                    callback: sender,
+                    key_range: IndexedDBKeyRange::default(),
+                    index_name: Some(index_name.to_string()),
+                }),
+            ),
+        )
+        .unwrap();
+        receiver
+    };
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let count = recv_callback_timeout(&count, "index count after delete reply")
+        .expect("index count after delete should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "index count after delete commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+    assert_eq!(count, 2);
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_index_get_all_unique_directions_keep_scan_first_record() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-index-get-all-unique-directions";
+    let store_name = "books";
+    let index_name = "by_author";
+    let connection_id = expect_upgrade_and_initialize_database(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        Some(KeyPath::String("id".to_string())),
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    for (request_id, key, author) in [
+        (1, "book-a", "Alice"),
+        (2, "book-b", "Alice"),
+        (3, "book-c", "Bob"),
+    ] {
+        let put = put_item_with_indexes_request(
+            &ctx,
+            db_name,
+            store_name,
+            txn,
+            request_id,
+            IndexedDBKeyType::String(key.to_string()),
+            key.as_bytes().to_vec(),
+            vec![IndexedDBIndexEntry {
+                index_name: index_name.to_string(),
+                keys: vec![IndexedDBKeyType::String(author.to_string())],
+            }],
+        );
+        recv_callback_timeout(&put, "unique direction seed put reply")
+            .expect("unique direction seed put should succeed");
+        mark_request_handled(&ctx, db_name, txn, request_id);
+    }
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&commit_result, "unique direction seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let next_unique = get_all_records_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        IndexedDBGetAllDirection::NextUnique,
+        None,
+        1,
+    );
+    let prev_unique = get_all_records_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        IndexedDBGetAllDirection::PrevUnique,
+        None,
+        2,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let next_unique =
+        recv_callback_timeout(&next_unique, "nextunique reply").expect("nextunique should succeed");
+    let prev_unique =
+        recv_callback_timeout(&prev_unique, "prevunique reply").expect("prevunique should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    mark_request_handled(&ctx, db_name, txn, 2);
+    assert!(
+        recv_callback_timeout(&commit_result, "unique direction read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let primary_keys = |result: IndexedDBGetAllResult| {
+        let IndexedDBGetAllResult::Records(records) = result else {
+            panic!("expected records");
+        };
+        records
+            .into_iter()
+            .map(|record| record.primary_key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        primary_keys(next_unique),
+        vec![
+            IndexedDBKeyType::String("book-a".to_string()),
+            IndexedDBKeyType::String("book-c".to_string()),
+        ]
+    );
+    assert_eq!(
+        primary_keys(prev_unique),
+        vec![
+            IndexedDBKeyType::String("book-c".to_string()),
+            IndexedDBKeyType::String("book-a".to_string()),
+        ]
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let zero_count = get_all_records_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        IndexedDBGetAllDirection::Next,
+        Some(0),
+        3,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let zero_count =
+        recv_callback_timeout(&zero_count, "zero count reply").expect("zero count should succeed");
+    mark_request_handled(&ctx, db_name, txn, 3);
+    assert!(
+        recv_callback_timeout(&commit_result, "zero count read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let IndexedDBGetAllResult::Records(records) = zero_count else {
+        panic!("expected records");
+    };
+    assert_eq!(
+        records
+            .into_iter()
+            .map(|record| record.primary_key)
+            .collect::<Vec<_>>(),
+        vec![
+            IndexedDBKeyType::String("book-a".to_string()),
+            IndexedDBKeyType::String("book-b".to_string()),
+            IndexedDBKeyType::String("book-c".to_string()),
+        ]
+    );
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_index_get_all_keys_returns_primary_keys() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-index-get-all-keys";
+    let store_name = "books";
+    let index_name = "by_author";
+    let connection_id = expect_upgrade_and_initialize_database(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        Some(KeyPath::String("id".to_string())),
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    for (request_id, key, author) in [
+        (1, "book-a", "Alice"),
+        (2, "book-b", "Alice"),
+        (3, "book-c", "Bob"),
+    ] {
+        let put = put_item_with_indexes_request(
+            &ctx,
+            db_name,
+            store_name,
+            txn,
+            request_id,
+            IndexedDBKeyType::String(key.to_string()),
+            key.as_bytes().to_vec(),
+            vec![IndexedDBIndexEntry {
+                index_name: index_name.to_string(),
+                keys: vec![IndexedDBKeyType::String(author.to_string())],
+            }],
+        );
+        recv_callback_timeout(&put, "index keys seed put reply")
+            .expect("index keys seed put should succeed");
+        mark_request_handled(&ctx, db_name, txn, request_id);
+    }
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&commit_result, "index keys seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let keys = get_all_keys_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        1,
+    );
+    let records = get_all_records_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        IndexedDBGetAllDirection::Next,
+        None,
+        2,
+    );
+    let records_keys = get_all_keys_records_request(&ctx, db_name, store_name, index_name, txn, 3);
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let keys = recv_callback_timeout(&keys, "index getAllKeys reply")
+        .expect("index getAllKeys should succeed");
+    let records = recv_callback_timeout(&records, "index getAllRecords reply")
+        .expect("index getAllRecords should succeed");
+    let records_keys = recv_callback_timeout(&records_keys, "index getAllKeys records reply")
+        .expect("index getAllKeys records should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    mark_request_handled(&ctx, db_name, txn, 2);
+    mark_request_handled(&ctx, db_name, txn, 3);
+    assert!(
+        recv_callback_timeout(&commit_result, "index getAllKeys read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    // <https://w3c.github.io/IndexedDB/#dom-idbindex-getallkeys>
+    // getAllKeys() returns the primary key for each index entry.
+    assert_eq!(
+        keys,
+        vec![
+            IndexedDBKeyType::String("book-a".to_string()),
+            IndexedDBKeyType::String("book-b".to_string()),
+            IndexedDBKeyType::String("book-c".to_string()),
+        ]
+    );
+    let IndexedDBGetAllResult::Keys(records_keys) = records_keys else {
+        panic!("expected keys");
+    };
+    assert_eq!(
+        records_keys,
+        vec![
+            IndexedDBKeyType::String("book-a".to_string()),
+            IndexedDBKeyType::String("book-b".to_string()),
+            IndexedDBKeyType::String("book-c".to_string()),
+        ]
+    );
+
+    let IndexedDBGetAllResult::Records(records) = records else {
+        panic!("expected records");
+    };
+    assert_eq!(
+        records
+            .into_iter()
+            .map(|record| (record.key, record.primary_key))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                IndexedDBKeyType::String("Alice".to_string()),
+                IndexedDBKeyType::String("book-a".to_string()),
+            ),
+            (
+                IndexedDBKeyType::String("Alice".to_string()),
+                IndexedDBKeyType::String("book-b".to_string()),
+            ),
+            (
+                IndexedDBKeyType::String("Bob".to_string()),
+                IndexedDBKeyType::String("book-c".to_string()),
+            ),
+        ]
+    );
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_unique_index_constraint_aborts_upgrade() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-unique-index";
+    let store_name = "items";
+    let connection_id = expect_upgrade_and_initialize_database(
+        &ctx,
+        db_name,
+        store_name,
+        "initial_index",
+        Some(KeyPath::String("id".to_string())),
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let first = put_item(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        IndexedDBKeyType::String("one".to_string()),
+        b"first".to_vec(),
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&first, "unique index seed reply")
+            .expect("unique index seed should succeed") ==
+            PutItemResult::Key(IndexedDBKeyType::String("one".to_string()))
+    );
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "unique index seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let second = put_item(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        IndexedDBKeyType::String("two".to_string()),
+        b"second".to_vec(),
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&second, "unique index second seed reply")
+            .expect("unique index second seed should succeed") ==
+            PutItemResult::Key(IndexedDBKeyType::String("two".to_string()))
+    );
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "unique index second seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+    close_database(&ctx, connection_id, db_name);
+
+    let receiver = open_database(&ctx, db_name, Some(2));
+    let aborted = loop {
+        match recv_callback_timeout(&receiver, "unique index upgrade reply") {
+            ConnectionMsg::Upgrade { transaction, .. } => {
+                let create_index = create_index_with_entries(
+                    &ctx,
+                    db_name,
+                    store_name,
+                    transaction,
+                    "by_value",
+                    KeyPath::String("value".to_string()),
+                    true,
+                    false,
+                    vec![
+                        IndexedDBIndexBackfillEntry {
+                            object_data_key: IndexedDBKeyType::String("one".to_string()),
+                            keys: vec![IndexedDBKeyType::String("duplicate".to_string())],
+                        },
+                        IndexedDBIndexBackfillEntry {
+                            object_data_key: IndexedDBKeyType::String("two".to_string()),
+                            keys: vec![IndexedDBKeyType::String("duplicate".to_string())],
+                        },
+                    ],
+                );
+                let error = recv_callback_timeout(&create_index, "unique index conflict reply");
+                assert_eq!(error, BackendError::Constraint);
+                abort_upgrade_transaction(&ctx, db_name, transaction);
+            },
+            ConnectionMsg::AbortError { .. } => break true,
+            ConnectionMsg::TxnMaybeCommit { .. } => continue,
+            ConnectionMsg::Connection { .. } => {
+                panic!("unique index conflict must abort the upgrade")
+            },
+            other => panic!("unexpected unique index open message: {other:?}"),
+        }
+    };
+    assert!(aborted, "unique index conflict must abort the upgrade");
+    assert_eq!(get_version(&ctx, db_name), 1);
+
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_multi_entry_index_updates_and_clear() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-multi-entry";
+    let store_name = "items";
+    let index_name = "by_tag";
+    let connection_id = expect_upgrade_and_initialize_database_with_index(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        KeyPath::String("tags".to_string()),
+        false,
+        true,
+        None,
+    );
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let put = put_item_with_indexes_request(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        1,
+        IndexedDBKeyType::Number(1.0),
+        b"first".to_vec(),
+        vec![IndexedDBIndexEntry {
+            index_name: index_name.to_string(),
+            keys: vec![
+                IndexedDBKeyType::String("red".to_string()),
+                IndexedDBKeyType::String("blue".to_string()),
+                IndexedDBKeyType::String("red".to_string()),
+            ],
+        }],
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    recv_callback_timeout(&put, "multiEntry seed put reply")
+        .expect("multiEntry seed put should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let blue_keys = get_all_keys_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("blue".to_string())),
+        1,
+    );
+    let blue_items = get_all_items_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("blue".to_string())),
+        2,
+    );
+    let count = count_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        3,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let blue_keys = recv_callback_timeout(&blue_keys, "multiEntry keys reply")
+        .expect("multiEntry keys should succeed");
+    let blue_items = recv_callback_timeout(&blue_items, "multiEntry items reply")
+        .expect("multiEntry items should succeed");
+    let count = recv_callback_timeout(&count, "multiEntry count reply")
+        .expect("multiEntry count should succeed");
+    for request_id in 1..=3 {
+        mark_request_handled(&ctx, db_name, txn, request_id);
+    }
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(blue_keys, vec![IndexedDBKeyType::Number(1.0)]);
+    assert_eq!(blue_items, vec![b"first".to_vec()]);
+    assert_eq!(count, 2);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let put = put_item_with_indexes_request(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        1,
+        IndexedDBKeyType::Number(1.0),
+        b"updated".to_vec(),
+        vec![IndexedDBIndexEntry {
+            index_name: index_name.to_string(),
+            keys: vec![IndexedDBKeyType::String("green".to_string())],
+        }],
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    recv_callback_timeout(&put, "multiEntry update put reply")
+        .expect("multiEntry update put should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry update commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let old_count = count_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("blue".to_string())),
+        1,
+    );
+    let green_items = get_all_items_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("green".to_string())),
+        2,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let old_count = recv_callback_timeout(&old_count, "multiEntry old count reply")
+        .expect("multiEntry old count should succeed");
+    let green_items = recv_callback_timeout(&green_items, "multiEntry updated items reply")
+        .expect("multiEntry updated items should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    mark_request_handled(&ctx, db_name, txn, 2);
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry updated read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(old_count, 0);
+    assert_eq!(green_items, vec![b"updated".to_vec()]);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let clear = clear_items(&ctx, db_name, store_name, txn);
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    recv_callback_timeout(&clear, "multiEntry clear reply")
+        .expect("multiEntry clear should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry clear commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let count = count_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        index_name,
+        txn,
+        IndexedDBKeyRange::default(),
+        1,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let count = recv_callback_timeout(&count, "multiEntry count after clear reply")
+        .expect("multiEntry count after clear should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "multiEntry clear read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(count, 0);
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_create_index_uses_backfill_entries() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-create-index-backfill";
+    let store_name = "items";
+    let connection_id =
+        expect_upgrade_and_initialize_database(&ctx, db_name, store_name, "initial_index", None);
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let put = put_item_with_indexes_request(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        1,
+        IndexedDBKeyType::Number(1.0),
+        b"first".to_vec(),
+        Vec::new(),
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    recv_callback_timeout(&put, "backfill seed put reply")
+        .expect("backfill seed put should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    assert!(
+        recv_callback_timeout(&commit_result, "backfill seed commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+    close_database(&ctx, connection_id, db_name);
+
+    let receiver = open_database(&ctx, db_name, Some(2));
+    let connection_id = loop {
+        match recv_callback_timeout(&receiver, "backfill upgrade reply") {
+            ConnectionMsg::Upgrade { transaction, .. } => {
+                let create_index = create_index_with_entries(
+                    &ctx,
+                    db_name,
+                    store_name,
+                    transaction,
+                    "by_tag",
+                    KeyPath::String("tags".to_string()),
+                    false,
+                    true,
+                    vec![IndexedDBIndexBackfillEntry {
+                        object_data_key: IndexedDBKeyType::Number(1.0),
+                        keys: vec![
+                            IndexedDBKeyType::String("red".to_string()),
+                            IndexedDBKeyType::String("blue".to_string()),
+                        ],
+                    }],
+                );
+                expect_no_schema_error(&create_index, "create index backfill");
+                commit_upgrade_transaction(&ctx, db_name, transaction);
+            },
+            ConnectionMsg::Connection { id, upgraded, .. } => {
+                assert!(upgraded);
+                break id;
+            },
+            other => panic!("unexpected backfill upgrade message: {other:?}"),
+        }
+    };
+
+    let txn = create_transaction(
+        &ctx,
+        db_name,
+        IndexedDBTxnMode::Readonly,
+        vec![store_name.to_string()],
+    );
+    let keys = get_all_keys_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        "by_tag",
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("red".to_string())),
+        1,
+    );
+    let items = get_all_items_for_index_request(
+        &ctx,
+        db_name,
+        store_name,
+        "by_tag",
+        txn,
+        IndexedDBKeyRange::only(IndexedDBKeyType::String("blue".to_string())),
+        2,
+    );
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    let keys = recv_callback_timeout(&keys, "backfill index keys reply")
+        .expect("backfill index keys should succeed");
+    let items = recv_callback_timeout(&items, "backfill index items reply")
+        .expect("backfill index items should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+    mark_request_handled(&ctx, db_name, txn, 2);
+    assert!(
+        recv_callback_timeout(&commit_result, "backfill read commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(keys, vec![IndexedDBKeyType::Number(1.0)]);
+    assert_eq!(items, vec![b"first".to_vec()]);
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_close_waits_for_active_transaction() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-close-waits-transaction";
+    let store_name = "items";
+    let (connection_id, _initial_receiver) =
+        open_database_with_initial_store(&ctx, db_name, store_name);
+
+    let txn = create_transaction_for_connection(
+        &ctx,
+        db_name,
+        Some(connection_id),
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let put = put_item_request(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        1,
+        Some(IndexedDBKeyType::String("key".to_string())),
+        b"value".to_vec(),
+        true,
+    );
+    recv_callback_timeout(&put, "close-wait put reply").expect("close-wait put should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+
+    close_database(&ctx, connection_id, db_name);
+
+    let (_, mut upgrade_receiver) = open_database_with_id(&ctx, db_name, Some(2), Uuid::new_v4());
+    match recv_event_timeout(
+        &upgrade_receiver,
+        "blocked event while the transaction keeps the connection open",
+    ) {
+        ConnectionMsg::Blocked {
+            name,
+            id: _,
+            version,
+            old_version,
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(version, Some(2));
+            assert_eq!(old_version, 1);
+        },
+        other => panic!("unexpected first upgrade message: {other:?}"),
+    }
+    expect_no_event(
+        &upgrade_receiver,
+        "the blocked event is only dispatched once",
+    );
+
+    let commit_result = commit_transaction(&ctx, db_name, txn);
+    assert!(
+        recv_callback_timeout(&commit_result, "close-wait commit reply")
+            .result
+            .is_ok()
+    );
+    finish_transaction(&ctx, db_name, txn);
+
+    match recv_event_timeout(
+        &mut upgrade_receiver,
+        "upgrade event after transaction finished",
+    ) {
+        ConnectionMsg::Upgrade {
+            name,
+            version,
+            old_version,
+            transaction,
+            ..
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(version, 2);
+            assert_eq!(old_version, 1);
+            commit_upgrade_transaction(&ctx, db_name, transaction);
+        },
+        other => panic!("unexpected upgrade message: {other:?}"),
+    }
+
+    let connection_id =
+        match recv_event_timeout(&mut upgrade_receiver, "connection after upgrade completion") {
+            ConnectionMsg::Connection { id, upgraded, .. } => {
+                assert!(upgraded);
+                id
+            },
+            other => panic!("unexpected connection message: {other:?}"),
+        };
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_delete_waits_for_active_transaction() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-delete-waits-transaction";
+    let store_name = "items";
+    let (connection_id, initial_receiver) =
+        open_database_with_initial_store(&ctx, db_name, store_name);
+
+    let txn = create_transaction_for_connection(
+        &ctx,
+        db_name,
+        Some(connection_id),
+        IndexedDBTxnMode::Readwrite,
+        vec![store_name.to_string()],
+    );
+    let put = put_item_request(
+        &ctx,
+        db_name,
+        store_name,
+        txn,
+        1,
+        Some(IndexedDBKeyType::String("key".to_string())),
+        b"value".to_vec(),
+        true,
+    );
+    recv_callback_timeout(&put, "delete-wait put reply").expect("delete-wait put should succeed");
+    mark_request_handled(&ctx, db_name, txn, 1);
+
+    let delete_request_id = Uuid::new_v4();
+    let (delete_receiver, event_receiver) = delete_database(&ctx, delete_request_id, db_name);
+
+    match recv_lifecycle_event(&initial_receiver, "delete versionchange event") {
+        ConnectionMsg::VersionChange {
+            name,
+            id,
+            version,
+            old_version,
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(id, connection_id);
+            assert_eq!(version, None);
+            assert_eq!(old_version, 1);
+        },
+        other => panic!("unexpected first delete event: {other:?}"),
+    }
+    expect_no_delete_result(
+        &delete_receiver,
+        "the versionchange event has not completed",
+    );
+
+    notify_end_of_version_change(&ctx, delete_request_id, db_name, 1, connection_id);
+
+    match recv_lifecycle_event(&event_receiver, "delete blocked event") {
+        ConnectionMsg::Blocked {
+            name,
+            id,
+            version,
+            old_version,
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(id, delete_request_id);
+            assert_eq!(version, None);
+            assert_eq!(old_version, 1);
+        },
+        other => panic!("unexpected delete event after versionchange: {other:?}"),
+    }
+    expect_no_delete_result(
+        &delete_receiver,
+        "the connection still has an active transaction",
+    );
+
+    close_database(&ctx, connection_id, db_name);
+    expect_no_event(&event_receiver, "the blocked event is only dispatched once");
+    expect_no_delete_result(
+        &delete_receiver,
+        "close is pending on the active transaction",
+    );
+
+    finish_transaction(&ctx, db_name, txn);
+
+    assert_eq!(
+        recv_callback_timeout(&delete_receiver, "delete result after transaction finished"),
+        Ok(1)
+    );
+    expect_no_event(&event_receiver, "the delete request completed");
+
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_close_before_versionchange_does_not_restart_upgrade() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-close-before-versionchange";
+    let store_name = "items";
+    let (connection_id, initial_receiver) =
+        open_database_with_initial_store(&ctx, db_name, store_name);
+
+    let upgrade_request_id = Uuid::new_v4();
+    let (_, upgrade_receiver) = open_database_with_id(&ctx, db_name, Some(2), upgrade_request_id);
+    match recv_lifecycle_event(&initial_receiver, "upgrade versionchange event") {
+        ConnectionMsg::VersionChange {
+            name,
+            id,
+            version,
+            old_version,
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(id, connection_id);
+            assert_eq!(version, Some(2));
+            assert_eq!(old_version, 1);
+        },
+        other => panic!("unexpected upgrade versionchange event: {other:?}"),
+    }
+
+    // The connection has no live transactions, so closing it also fulfills the
+    // open request's wait for the pending versionchange callback.
+    close_database(&ctx, connection_id, db_name);
+    match recv_event_timeout(&upgrade_receiver, "upgrade after connection close") {
+        ConnectionMsg::Upgrade {
+            name,
+            version,
+            old_version,
+            transaction,
+            ..
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(version, 2);
+            assert_eq!(old_version, 1);
+            commit_upgrade_transaction(&ctx, db_name, transaction);
+        },
+        other => panic!("unexpected upgrade event after connection close: {other:?}"),
+    }
+
+    let connection_id = match recv_event_timeout(&upgrade_receiver, "upgraded connection") {
+        ConnectionMsg::Connection { id, upgraded, .. } => {
+            assert!(upgraded);
+            id
+        },
+        other => panic!("unexpected upgrade completion event: {other:?}"),
+    };
+
+    // A late acknowledgement from the closed connection must not start a
+    // second upgrade for the same open request.
+    notify_end_of_version_change(&ctx, upgrade_request_id, db_name, 1, connection_id);
+    expect_no_event(&upgrade_receiver, "late versionchange acknowledgement");
+
+    close_database(&ctx, connection_id, db_name);
+    ctx.shutdown();
+}
+
+#[test]
+fn test_indexeddb_close_before_versionchange_completes_delete() {
+    let ctx = IndexedDbTestContext::new();
+    let db_name = "indexeddb-delete-close-before-versionchange";
+    let store_name = "items";
+    let (connection_id, initial_receiver) =
+        open_database_with_initial_store(&ctx, db_name, store_name);
+
+    let delete_request_id = Uuid::new_v4();
+    let (delete_receiver, event_receiver) = delete_database(&ctx, delete_request_id, db_name);
+    match recv_lifecycle_event(&initial_receiver, "delete versionchange event") {
+        ConnectionMsg::VersionChange {
+            name,
+            id,
+            version,
+            old_version,
+        } => {
+            assert_eq!(name, db_name);
+            assert_eq!(id, connection_id);
+            assert_eq!(version, None);
+            assert_eq!(old_version, 1);
+        },
+        other => panic!("unexpected delete versionchange event: {other:?}"),
+    }
+
+    close_database(&ctx, connection_id, db_name);
+    assert_eq!(
+        recv_callback_timeout(&delete_receiver, "delete after connection close"),
+        Ok(1)
+    );
+
+    // The connection is gone, so the late callback is stale. It must neither
+    // emit a second blocked event nor leave the delete request pending.
+    notify_end_of_version_change(&ctx, delete_request_id, db_name, 1, connection_id);
+    expect_no_event(&event_receiver, "late delete versionchange acknowledgement");
+
     ctx.shutdown();
 }

@@ -100,6 +100,10 @@ impl IDBDatabase {
         self.name.clone().root()
     }
 
+    pub(crate) fn get_id(&self) -> Uuid {
+        self.id
+    }
+
     pub fn object_stores(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
         DOMStringList::new(
             cx,

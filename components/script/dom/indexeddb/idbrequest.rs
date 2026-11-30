@@ -5,6 +5,7 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -13,12 +14,15 @@ use js::jsapi::Heap;
 use js::jsval::{DoubleValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
-use script_bindings::reflector::{DomObject, reflect_dom_object};
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
+use script_bindings::trace::RootedTraceableBox;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBGetAllResult,
+    IndexedDBKeyType, IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -26,6 +30,9 @@ use crate::dom::bindings::codegen::Bindings::IDBRequestBinding::{
     IDBRequestMethods, IDBRequestReadyState,
 };
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::IDBTransactionMode;
+use crate::dom::bindings::codegen::UnionTypes::{
+    IDBObjectStoreOrIDBIndex, IDBObjectStoreOrIDBIndexOrIDBCursor,
+};
 use crate::dom::bindings::error::{Error, Fallible, create_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -38,7 +45,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
-use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
@@ -56,6 +63,7 @@ pub enum IdbResult {
     Value(Vec<u8>),
     Values(Vec<Vec<u8>>),
     Count(u64),
+    GetAllResult(IndexedDBGetAllResult),
     Iterate(Vec<IndexedDBRecord>),
     Error(Error),
     None,
@@ -89,7 +97,9 @@ impl From<PutItemResult> for IdbResult {
     fn from(value: PutItemResult) -> Self {
         match value {
             PutItemResult::Key(key) => Self::Key(key),
-            PutItemResult::CannotOverwrite => Self::Error(Error::Constraint(None)),
+            PutItemResult::CannotOverwrite | PutItemResult::Constraint => {
+                Self::Error(Error::Constraint(None))
+            },
         }
     }
 }
@@ -97,6 +107,12 @@ impl From<PutItemResult> for IdbResult {
 impl From<Vec<IndexedDBRecord>> for IdbResult {
     fn from(value: Vec<IndexedDBRecord>) -> Self {
         Self::Iterate(value)
+    }
+}
+
+impl From<IndexedDBGetAllResult> for IdbResult {
+    fn from(value: IndexedDBGetAllResult) -> Self {
+        Self::GetAllResult(value)
     }
 }
 
@@ -192,7 +208,11 @@ impl RequestListener {
                     rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
                     for (i, serialized_data) in serialized_values.into_iter().enumerate() {
                         let result = postcard::from_bytes(&serialized_data)
-                            .map_err(|_| Error::Data(None))
+                            .map_err(|_| {
+                                Error::Data(Some(
+                                    "Could not deserialize IndexedDB getAll() value".to_owned(),
+                                ))
+                            })
                             .and_then(|data| {
                                 structuredclone::read(cx, &global, data, values.handle_mut_at(i))
                             });
@@ -212,6 +232,81 @@ impl RequestListener {
                 },
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));
+                },
+                IdbResult::GetAllResult(IndexedDBGetAllResult::Values(serialized_values)) => {
+                    rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
+                    for (i, serialized_data) in serialized_values.into_iter().enumerate() {
+                        let result = postcard::from_bytes(&serialized_data)
+                            .map_err(|_| Error::Data(None))
+                            .and_then(|data| {
+                                structuredclone::read(cx, &global, data, values.handle_mut_at(i))
+                            });
+                        if let Err(e) = result {
+                            warn!("Error reading structuredclone data");
+                            Self::handle_async_request_error(
+                                &global,
+                                cx,
+                                request,
+                                e,
+                                self.request_id,
+                            );
+                            return;
+                        };
+                    }
+                    values.to_jsval(cx, answer.handle_mut());
+                },
+                IdbResult::GetAllResult(IndexedDBGetAllResult::Keys(keys)) => {
+                    rooted!(&in(cx) let mut array = vec![JSVal::default(); keys.len()]);
+                    for (i, key) in keys.into_iter().enumerate() {
+                        key_type_to_jsval(cx, &key, array.handle_mut_at(i));
+                    }
+                    array.to_jsval(cx, answer.handle_mut());
+                },
+                IdbResult::GetAllResult(IndexedDBGetAllResult::Records(records)) => {
+                    rooted!(&in(cx) let mut array = vec![JSVal::default(); records.len()]);
+                    for (i, record) in records.into_iter().enumerate() {
+                        let serialized = postcard::from_bytes(&record.value).map_err(|_| {
+                            Error::Data(Some(
+                                "Could not deserialize IndexedDB getAllRecords() value".to_owned(),
+                            ))
+                        });
+                        let data = match serialized {
+                            Ok(data) => data,
+                            Err(e) => {
+                                warn!("Error reading structuredclone data");
+                                Self::handle_async_request_error(
+                                    &global,
+                                    cx,
+                                    request,
+                                    e,
+                                    self.request_id,
+                                );
+                                return;
+                            },
+                        };
+                        rooted!(&in(cx) let mut value = JSVal::default());
+                        if let Err(e) = structuredclone::read(cx, &global, data, value.handle_mut())
+                        {
+                            warn!("Error reading structuredclone data");
+                            Self::handle_async_request_error(
+                                &global,
+                                cx,
+                                request,
+                                e,
+                                self.request_id,
+                            );
+                            return;
+                        }
+                        let record = IDBRecord::new(
+                            cx,
+                            &global,
+                            record.key,
+                            record.primary_key,
+                            RootedTraceableBox::from_box(Heap::boxed(value.get())),
+                        );
+                        record.to_jsval(cx, array.handle_mut_at(i));
+                    }
+                    array.to_jsval(cx, answer.handle_mut());
                 },
                 IdbResult::Iterate(records) => {
                     let param = self.iteration_param.as_ref().expect(
@@ -400,7 +495,8 @@ pub struct IDBRequest {
     #[ignore_malloc_size_of = "mozjs"]
     result: Heap<JSVal>,
     error: MutNullableDom<DOMException>,
-    source: MutNullableDom<IDBObjectStore>,
+    #[ignore_malloc_size_of = "mozjs"]
+    source: DomRefCell<Option<IDBObjectStoreOrIDBIndexOrIDBCursor>>,
     transaction: MutNullableDom<IDBTransaction>,
     ready_state: Cell<IDBRequestReadyState>,
 }
@@ -412,18 +508,18 @@ impl IDBRequest {
 
             result: Heap::default(),
             error: Default::default(),
-            source: Default::default(),
+            source: DomRefCell::new(None),
             transaction: Default::default(),
             ready_state: Cell::new(IDBRequestReadyState::Pending),
         }
     }
 
     pub fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<IDBRequest> {
-        reflect_dom_object(cx, Box::new(IDBRequest::new_inherited()), global)
+        reflect_weak_referenceable_dom_object(cx, Rc::new(IDBRequest::new_inherited()), global)
     }
 
-    pub fn set_source(&self, source: Option<&IDBObjectStore>) {
-        self.source.set(source);
+    pub fn set_source(&self, source: IDBObjectStoreOrIDBIndexOrIDBCursor) {
+        *self.source.borrow_mut() = Some(source);
     }
 
     pub fn set_ready_state_done(&self) {
@@ -464,10 +560,24 @@ impl IDBRequest {
         self.transaction.get()
     }
 
+    /// Creates a request whose source is not one of the interfaces accepted by
+    /// `execute_async()` (currently a cursor). The caller must set the
+    /// transaction and submit the request before returning it to script.
+    pub(crate) fn new_with_source(
+        cx: &mut JSContext,
+        transaction: &IDBTransaction,
+        source: IDBObjectStoreOrIDBIndexOrIDBCursor,
+    ) -> DomRoot<IDBRequest> {
+        let request = IDBRequest::new(cx, &transaction.global());
+        request.set_source(source);
+        request.set_transaction(transaction);
+        request
+    }
+
     // https://www.w3.org/TR/IndexedDB-3/#asynchronously-execute-a-request
     pub fn execute_async<T, F>(
         cx: &mut JSContext,
-        source: &IDBObjectStore,
+        source: &IDBObjectStoreOrIDBIndex,
         operation_fn: F,
         request: Option<DomRoot<IDBRequest>>,
         iteration_param: Option<IterationParam>,
@@ -477,7 +587,15 @@ impl IDBRequest {
         F: FnOnce(GenericCallback<BackendResult<T>>) -> AsyncOperation,
     {
         // Step 1: Let transaction be the transaction associated with source.
-        let transaction = source.transaction();
+        let (transaction, store_name) = match source {
+            IDBObjectStoreOrIDBIndex::IDBObjectStore(store) => {
+                (store.transaction(), String::from(store.get_name()))
+            },
+            IDBObjectStoreOrIDBIndex::IDBIndex(index) => {
+                let store = index.object_store();
+                (store.transaction(), String::from(store.get_name()))
+            },
+        };
         let global = transaction.global();
         // Step 2: Assert: transaction is active.
         if !transaction.is_active() || !transaction.is_usable() {
@@ -489,7 +607,15 @@ impl IDBRequest {
         // Step 3: If request was not given, let request be a new request with source as source.
         let request = request.unwrap_or_else(|| {
             let new_request = IDBRequest::new(cx, &global);
-            new_request.set_source(Some(source));
+            let source = match source {
+                IDBObjectStoreOrIDBIndex::IDBObjectStore(store) => {
+                    IDBObjectStoreOrIDBIndexOrIDBCursor::IDBObjectStore(store.clone())
+                },
+                IDBObjectStoreOrIDBIndex::IDBIndex(index) => {
+                    IDBObjectStoreOrIDBIndexOrIDBCursor::IDBIndex(index.clone())
+                },
+            };
+            new_request.set_source(source);
             new_request.set_transaction(&transaction);
             new_request
         });
@@ -555,7 +681,7 @@ impl IDBRequest {
             .send(IndexedDBThreadMsg::Async(
                 global.origin().immutable().clone(),
                 String::from(transaction.get_db_name()),
-                String::from(source.get_name()),
+                store_name,
                 transaction.get_serial_number(),
                 request_id,
                 transaction_mode,
@@ -601,8 +727,18 @@ impl IDBRequestMethods<crate::DomTypeHolder> for IDBRequest {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-source>
-    fn GetSource(&self) -> Option<DomRoot<IDBObjectStore>> {
-        self.source.get()
+    fn GetSource(&self) -> Option<IDBObjectStoreOrIDBIndexOrIDBCursor> {
+        self.source.borrow().as_ref().map(|source| match source {
+            IDBObjectStoreOrIDBIndexOrIDBCursor::IDBObjectStore(store) => {
+                IDBObjectStoreOrIDBIndexOrIDBCursor::IDBObjectStore(store.clone())
+            },
+            IDBObjectStoreOrIDBIndexOrIDBCursor::IDBIndex(index) => {
+                IDBObjectStoreOrIDBIndexOrIDBCursor::IDBIndex(index.clone())
+            },
+            IDBObjectStoreOrIDBIndexOrIDBCursor::IDBCursor(cursor) => {
+                IDBObjectStoreOrIDBIndexOrIDBCursor::IDBCursor(cursor.clone())
+            },
+        })
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-transaction>

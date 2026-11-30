@@ -15,17 +15,24 @@ interface IDBIndex {
   readonly attribute boolean multiEntry;
   readonly attribute boolean unique;
 
-  // [NewObject] IDBRequest get(any query);
-  // [NewObject] IDBRequest getKey(any query);
-  // [NewObject] IDBRequest getAll(optional any queryOrOptions,
-  //                               optional [EnforceRange] unsigned long count);
-  // [NewObject] IDBRequest getAllKeys(optional any queryOrOptions,
-  //                                   optional [EnforceRange] unsigned long count);
-  // [NewObject] IDBRequest getAllRecords(optional IDBGetAllOptions options = {});
-  // [NewObject] IDBRequest count(optional any query);
+  [NewObject, Throws] IDBRequest get(any query);
+  [NewObject, Throws] IDBRequest getKey(any query);
+  [NewObject, Throws] IDBRequest getAll(optional any queryOrOptions,
+                                optional [EnforceRange] unsigned long count);
+  [NewObject, Throws] IDBRequest getAllKeys(optional any queryOrOptions,
+                                    optional [EnforceRange] unsigned long count);
+  [NewObject, Throws] IDBRequest getAllRecords(optional IDBGetAllOptions options = {});
+  [NewObject, Throws] IDBRequest count(optional any query);
 
   [NewObject, Throws] IDBRequest openCursor(optional any query,
                                     optional IDBCursorDirection direction = "next");
   [NewObject, Throws] IDBRequest openKeyCursor(optional any query,
                                        optional IDBCursorDirection direction = "next");
+};
+
+// https://w3c.github.io/IndexedDB/#dictdef-idbgetalloptions
+dictionary IDBGetAllOptions {
+  any query = null;
+  [EnforceRange] unsigned long count;
+  IDBCursorDirection direction = "next";
 };

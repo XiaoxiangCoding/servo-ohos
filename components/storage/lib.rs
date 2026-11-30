@@ -9,7 +9,7 @@ compile_error!(
 
 #[cfg(ohos_rdb)]
 pub(crate) mod blob_text;
-#[cfg(ohos_rdb)]
+#[cfg(any(feature = "sqlite-backend", ohos_rdb))]
 pub(crate) mod client_storage_shared;
 
 #[cfg(ohos_rdb)]

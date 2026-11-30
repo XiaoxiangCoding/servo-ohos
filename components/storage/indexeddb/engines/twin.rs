@@ -95,6 +95,14 @@ impl KvsEngine for TwinEngine {
         }
     }
 
+    fn commit_transaction(&self, transaction: u64) -> Result<(), Self::Error> {
+        delegate!(self, |engine| engine.commit_transaction(transaction))
+    }
+
+    fn abort_transaction(&self, transaction: u64) -> Result<(), Self::Error> {
+        delegate!(self, |engine| engine.abort_transaction(transaction))
+    }
+
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
         match self {
             TwinEngine::Sqlite(engine) => engine.key_generator_current_number(store_name),

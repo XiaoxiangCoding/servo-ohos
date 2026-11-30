@@ -4,20 +4,18 @@
 
 #![cfg(ohos_rdb)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use log::{info, warn};
 use malloc_size_of_derive::MallocSizeOf;
-use profile_traits::generic_callback::GenericCallback;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, BackendResult, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange,
-    IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+    BackendError, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType,
+    IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
 };
 
 use crate::indexeddb::IndexedDBDescription;
@@ -31,9 +29,6 @@ use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS};
 
 const INDEXEDDB_FILE_NAME: &str = "indexeddb.rdb";
 
-type CommitSuccessAction = Box<dyn FnOnce() + Send>;
-type CommitErrorAction = Box<dyn FnOnce(BackendError) + Send>;
-
 #[derive(MallocSizeOf)]
 pub(crate) struct OhosRdbEngine {
     #[ignore_malloc_size_of = "OHOS RDB handle"]
@@ -43,6 +38,8 @@ pub(crate) struct OhosRdbEngine {
     #[ignore_malloc_size_of = "ThreadPool"]
     write_pool: Arc<ThreadPool>,
     created_db_path: bool,
+    #[ignore_malloc_size_of = "OHOS RDB transaction handles"]
+    transactions: Arc<Mutex<HashMap<u64, OhosRdbTransaction>>>,
 }
 
 impl OhosRdbEngine {
@@ -61,6 +58,7 @@ impl OhosRdbEngine {
             read_pool: pool.clone(),
             write_pool: pool,
             created_db_path: created,
+            transactions: Default::default(),
         })
     }
 
@@ -172,127 +170,6 @@ impl OhosRdbEngine {
         encoding::deserialize(data).ok_or_else(|| Self::missing_row(context))
     }
 
-    fn enqueue_result<T>(
-        success_actions: &mut Vec<CommitSuccessAction>,
-        commit_error_actions: &mut Vec<CommitErrorAction>,
-        callback: GenericCallback<BackendResult<T>>,
-        result: BackendResult<T>,
-    ) where
-        T: Clone + Serialize + DeserializeOwned + Send + 'static,
-    {
-        let commit_error_callback = callback.clone();
-        success_actions.push(Box::new(move || {
-            let _ = callback.send(result);
-        }));
-        commit_error_actions.push(Box::new(move |error: BackendError| {
-            let _ = commit_error_callback.send(Err(error));
-        }));
-    }
-
-    /// Queue the outcome of a schema operation. Its callback only ever carries
-    /// an error, so `error` of `None` means the operation succeeded and nothing
-    /// is reported unless the commit itself fails.
-    fn enqueue_schema_result(
-        success_actions: &mut Vec<CommitSuccessAction>,
-        commit_error_actions: &mut Vec<CommitErrorAction>,
-        callback: GenericCallback<BackendError>,
-        error: Option<BackendError>,
-    ) {
-        let commit_error_callback = callback.clone();
-        if let Some(error) = error {
-            success_actions.push(Box::new(move || {
-                let _ = callback.send(error);
-            }));
-        }
-        commit_error_actions.push(Box::new(move |error: BackendError| {
-            let _ = commit_error_callback.send(error);
-        }));
-    }
-
-    fn enqueue_operation_error(
-        success_actions: &mut Vec<CommitSuccessAction>,
-        commit_error_actions: &mut Vec<CommitErrorAction>,
-        operation: AsyncOperation,
-        error: BackendError,
-    ) {
-        match operation {
-            // Mirrors `AsyncSchemaOperation::notify_error`: an operation that
-            // never ran only reports back for the two object store variants.
-            AsyncOperation::Schema(operation) => match operation {
-                AsyncSchemaOperation::CreateIndex { .. } |
-                AsyncSchemaOperation::RenameIndex { .. } |
-                AsyncSchemaOperation::DeleteIndex { .. } => {},
-                AsyncSchemaOperation::CreateObjectStore { callback, .. } |
-                AsyncSchemaOperation::DeleteObjectStore { callback } => {
-                    Self::enqueue_schema_result(
-                        success_actions,
-                        commit_error_actions,
-                        callback,
-                        Some(error),
-                    )
-                },
-            },
-            AsyncOperation::ReadOnly(operation) => match operation {
-                AsyncReadOnlyOperation::GetKey { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadOnlyOperation::GetItem { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadOnlyOperation::GetAllKeys { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadOnlyOperation::GetAllItems { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadOnlyOperation::Count { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadOnlyOperation::Iterate { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-            },
-            AsyncOperation::ReadWrite(operation) => match operation {
-                AsyncReadWriteOperation::PutItem { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadWriteOperation::RemoveItem { callback, .. } => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-                AsyncReadWriteOperation::Clear(callback) => Self::enqueue_result(
-                    success_actions,
-                    commit_error_actions,
-                    callback,
-                    Err(error),
-                ),
-            },
-        }
-    }
-
     fn query_optional_object_store(
         tx: &OhosRdbTransaction,
         store_name: &str,
@@ -327,6 +204,7 @@ impl OhosRdbEngine {
         key: IndexedDBKeyType,
         value: Vec<u8>,
         should_overwrite: bool,
+        index_entries: &[storage_traits::indexeddb::IndexedDBIndexEntry],
         key_generator_current_number: Option<i64>,
     ) -> OhosRdbResult<PutItemResult> {
         shared::put_item(
@@ -335,7 +213,9 @@ impl OhosRdbEngine {
             key,
             value,
             should_overwrite,
+            index_entries,
             key_generator_current_number,
+            Self::missing_row,
         )
     }
 
@@ -402,113 +282,82 @@ impl KvsEngine for OhosRdbEngine {
             self.write_pool.clone()
         };
         let store = self.store.clone();
+        let transactions = self.transactions.clone();
         spawning_pool.spawn(move || {
-            // Callback-timing divergence from the SQLite twin, by design: the
-            // SQLite engine runs each request on an autocommit connection and
-            // reports it immediately, while this engine defers every callback
-            // until commit() succeeds so no success is reported for a write
-            // that never became durable; if the commit fails, the whole batch
-            // reports Err (matching IndexedDB all-or-nothing transaction
-            // semantics).
-            // A write whose execution fails (its statements may have partially
-            // run) aborts the whole batch: the native transaction is rolled
-            // back and every queued callback reports the error. Validation
-            // failures that wrote nothing (missing key, exhausted key
-            // generator, unknown store) only fail their own request and the
-            // batch continues. Schema operations follow the same rule: DDL
-            // here is transactional, so it joins the batch transaction and a
-            // failing one aborts it.
-            let mut success_actions: Vec<CommitSuccessAction> = Vec::new();
-            let mut commit_error_actions: Vec<CommitErrorAction> = Vec::new();
-            let mut batch_error: Option<BackendError> = None;
-
-            // The guard's scope is deliberately just the transaction creation:
-            // the Mutex serializes calls on the shared store handle, while the
-            // batch below (including commit) drives the transaction's own
-            // dedicated native connection, which the native library
-            // synchronizes internally. See the Send justification on
-            // `OhosRdbStore` for the evidence.
-            let tx = {
-                let creation = store
+            let mut transactions = match transactions.lock() {
+                Ok(transactions) => transactions,
+                Err(_) => {
+                    for request in transaction.requests {
+                        request.operation.notify_error(BackendError::DbErr(
+                            "OHOS RDB transaction state lock poisoned".to_string(),
+                        ));
+                    }
+                    on_complete();
+                    return;
+                },
+            };
+            if !transactions.contains_key(&transaction.id) {
+                let created = store
                     .lock()
                     .map_err(|error| format!("{error:?}"))
                     .and_then(|store| store.transaction().map_err(|error| format!("{error:?}")));
-                match creation {
-                    Ok(tx) => tx,
+                match created {
+                    Ok(tx) => {
+                        transactions.insert(transaction.id, tx);
+                    },
                     Err(error) => {
                         for request in transaction.requests {
-                            Self::enqueue_operation_error(
-                                &mut success_actions,
-                                &mut commit_error_actions,
-                                request.operation,
-                                BackendError::DbErr(error.clone()),
-                            );
-                        }
-                        for action in success_actions {
-                            action();
+                            request
+                                .operation
+                                .notify_error(BackendError::DbErr(error.clone()));
                         }
                         on_complete();
                         return;
                     },
                 }
-            };
+            }
+            let tx = transactions
+                .get(&transaction.id)
+                .expect("transaction was inserted above");
+            let mut batch_error: Option<BackendError> = None;
 
             let mut requests = transaction.requests.into_iter();
-            // The guard is checked before pulling the next request, so an
-            // aborted batch leaves every unprocessed request in `requests` for
-            // the error pass below rather than dropping one on the floor.
-            while batch_error.is_none() {
-                let Some(request) = requests.next() else {
-                    break;
-                };
-
-                // Runs before the store lookup below, because the store it
-                // creates does not exist yet.
+            while let Some(request) = requests.next() {
                 if let AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
                     callback,
                     key_path,
                     auto_increment,
-                }) = request.operation
+                }) = &request.operation
                 {
-                    let error = shared::create_store(
-                        &tx,
+                    match shared::create_store(
+                        tx,
                         &request.store_name,
-                        key_path,
-                        auto_increment,
+                        key_path.clone(),
+                        *auto_increment,
                         Self::missing_row,
                         |err| err.into(),
-                    )
-                    .err()
-                    .map(|error| BackendError::DbErr(format!("{error:?}")));
-                    batch_error = error.clone();
-                    Self::enqueue_schema_result(
-                        &mut success_actions,
-                        &mut commit_error_actions,
-                        callback,
-                        error,
-                    );
+                    ) {
+                        Ok(_) => {},
+                        Err(error) => {
+                            let error = BackendError::DbErr(format!("{error:?}"));
+                            batch_error = Some(error.clone());
+                            let _ = callback.send(error);
+                        },
+                    }
                     continue;
                 }
 
-                let object_store = match Self::query_optional_object_store(&tx, &request.store_name)
+                let object_store = match Self::query_optional_object_store(tx, &request.store_name)
                 {
                     Ok(Some(store)) => store,
                     Ok(None) => {
-                        Self::enqueue_operation_error(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            request.operation,
-                            BackendError::StoreNotFound,
-                        );
+                        request.operation.notify_error(BackendError::StoreNotFound);
                         continue;
                     },
                     Err(error) => {
-                        Self::enqueue_operation_error(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            request.operation,
-                            BackendError::DbErr(format!("{error:?}")),
-                        );
+                        request
+                            .operation
+                            .notify_error(BackendError::DbErr(format!("{error:?}")));
                         continue;
                     },
                 };
@@ -519,33 +368,24 @@ impl KvsEngine for OhosRdbEngine {
                         key,
                         value,
                         should_overwrite,
+                        index_entries,
                         key_generator_current_number,
                     }) => {
                         let (key, key_generator_current_number) = match key {
                             Some(key) => (key, key_generator_current_number),
                             None => {
                                 if object_store.auto_increment == 0 {
-                                    Self::enqueue_result(
-                                        &mut success_actions,
-                                        &mut commit_error_actions,
-                                        callback,
-                                        Err(BackendError::DbErr(
-                                            "Missing key for PutItem request".to_string(),
-                                        )),
-                                    );
+                                    let _ = callback.send(Err(BackendError::DbErr(
+                                        "Missing key for PutItem request".to_string(),
+                                    )));
                                     continue;
                                 }
                                 let Some(next_key_generator_current_number) =
                                     object_store.auto_increment.checked_add(1)
                                 else {
-                                    Self::enqueue_result(
-                                        &mut success_actions,
-                                        &mut commit_error_actions,
-                                        callback,
-                                        Err(BackendError::DbErr(
-                                            "Key generator overflow".to_string(),
-                                        )),
-                                    );
+                                    let _ = callback.send(Err(BackendError::DbErr(
+                                        "Key generator overflow".to_string(),
+                                    )));
                                     continue;
                                 };
                                 (
@@ -555,101 +395,168 @@ impl KvsEngine for OhosRdbEngine {
                             },
                         };
                         let result = Self::put_item(
-                            &tx,
+                            tx,
                             &object_store,
                             key,
                             value,
                             should_overwrite,
+                            &index_entries,
                             key_generator_current_number,
                         )
-                        .map_err(|error| BackendError::DbErr(format!("{error:?}")));
+                        .map_err(|error| BackendError::DbErr(format!("{error:?}")))
+                        .and_then(|result| match result {
+                            PutItemResult::Constraint | PutItemResult::CannotOverwrite => {
+                                Err(BackendError::Constraint)
+                            },
+                            result => Ok(result),
+                        });
                         if let Err(error) = &result {
                             batch_error = Some(error.clone());
                         }
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            result,
-                        );
-                        if batch_error.is_some() {
-                            break;
-                        }
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            Self::object_data_rows(&tx, &object_store, key_range, Some(1))
-                                .map(|mut rows| rows.pop().map(|row| row.data))
-                                .map_err(|error| BackendError::DbErr(format!("{error:?}"))),
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => shared::get_index_item(tx, &index, key_range),
+                                None => Err(Self::missing_row("index lookup")),
+                            }),
+                            None => Self::object_data_rows(tx, &object_store, key_range, Some(1))
+                                .map(|mut rows| rows.pop().map(|row| row.data)),
+                        };
+                        let _ = callback.send(
+                            result.map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
                         callback,
                         key_range,
                         count,
+                        index_name,
                     }) => {
-                        let result = Self::object_data_rows(&tx, &object_store, key_range, count)
-                            .and_then(|rows| {
-                                rows.into_iter()
-                                    .map(|row| Self::decode_key(&row.key, "object data key decode"))
-                                    .collect::<OhosRdbResult<Vec<_>>>()
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => {
+                                    shared::get_index_all_keys(tx, &index, key_range, count)
+                                },
+                                None => Err(Self::missing_row("index lookup")),
                             })
-                            .map_err(|error| BackendError::DbErr(format!("{error:?}")));
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            result,
+                            .and_then(|keys| {
+                                keys.into_iter()
+                                    .map(|key| {
+                                        Self::decode_key(&key, "index object data key decode")
+                                    })
+                                    .collect::<OhosRdbResult<Vec<_>>>()
+                            }),
+                            None => Self::object_data_rows(tx, &object_store, key_range, count)
+                                .and_then(|rows| {
+                                    rows.into_iter()
+                                        .map(|row| {
+                                            Self::decode_key(&row.key, "object data key decode")
+                                        })
+                                        .collect::<OhosRdbResult<Vec<_>>>()
+                                }),
+                        };
+                        let _ = callback.send(
+                            result.map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                         callback,
                         key_range,
                         count,
+                        index_name,
                     }) => {
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            Self::object_data_rows(&tx, &object_store, key_range, count)
-                                .map(|rows| rows.into_iter().map(|row| row.data).collect())
-                                .map_err(|error| BackendError::DbErr(format!("{error:?}"))),
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => {
+                                    shared::get_index_all_items(tx, &index, key_range, count)
+                                },
+                                None => Err(Self::missing_row("index lookup")),
+                            }),
+                            None => Self::object_data_rows(tx, &object_store, key_range, count)
+                                .map(|rows| rows.into_iter().map(|row| row.data).collect()),
+                        };
+                        let _ = callback.send(
+                            result.map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                        callback,
+                        key_range,
+                        count,
+                        index_name,
+                        direction,
+                        primary_key_is_key,
+                        result_kind,
+                    }) => {
+                        let result = shared::get_all_records(
+                            tx,
+                            &object_store,
+                            key_range,
+                            count,
+                            index_name.as_deref(),
+                            direction,
+                            primary_key_is_key,
+                            result_kind,
+                            Self::missing_row,
+                        )
+                        .map_err(|error| BackendError::DbErr(format!("{error:?}")));
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
                         callback,
                         key_range,
                     }) => {
-                        let result = Self::delete_item(&tx, &object_store, key_range)
+                        let result = Self::delete_item(tx, &object_store, key_range)
                             .map_err(|error| BackendError::DbErr(format!("{error:?}")));
                         if let Err(error) = &result {
                             batch_error = Some(error.clone());
                         }
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            result,
-                        );
-                        if batch_error.is_some() {
-                            break;
-                        }
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            Self::count(&tx, &object_store, key_range)
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => shared::count_index(tx, &index, key_range),
+                                None => Err(Self::missing_row("index lookup")),
+                            }),
+                            None => Self::count(tx, &object_store, key_range),
+                        };
+                        let _ = callback.send(
+                            result
                                 .map(|count| count as u64)
                                 .map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
@@ -657,80 +564,97 @@ impl KvsEngine for OhosRdbEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
-                        let result = Self::object_data_rows(&tx, &object_store, key_range, None)
-                            .and_then(|rows| {
-                                rows.into_iter()
-                                    .map(|row| {
-                                        let key =
-                                            Self::decode_key(&row.key, "object data key decode")?;
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => shared::get_index_records(tx, &index, key_range),
+                                None => Err(Self::missing_row("index lookup")),
+                            })
+                            .and_then(|records| {
+                                records
+                                    .into_iter()
+                                    .map(|record| {
                                         Ok(IndexedDBRecord {
-                                            key: key.clone(),
-                                            primary_key: key,
-                                            value: row.data,
+                                            key: Self::decode_key(
+                                                &record.value,
+                                                "index key decode",
+                                            )?,
+                                            primary_key: Self::decode_key(
+                                                &record.object_data_key,
+                                                "index primary key decode",
+                                            )?,
+                                            value: record.data,
                                         })
                                     })
                                     .collect::<OhosRdbResult<Vec<_>>>()
-                            })
-                            .map_err(|error| BackendError::DbErr(format!("{error:?}")));
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            result,
+                            }),
+                            None => Self::object_data_rows(tx, &object_store, key_range, None)
+                                .and_then(|rows| {
+                                    rows.into_iter()
+                                        .map(|row| {
+                                            let key = Self::decode_key(
+                                                &row.key,
+                                                "object data key decode",
+                                            )?;
+                                            Ok(IndexedDBRecord {
+                                                key: key.clone(),
+                                                primary_key: key,
+                                                value: row.data,
+                                            })
+                                        })
+                                        .collect::<OhosRdbResult<Vec<_>>>()
+                                }),
+                        };
+                        let _ = callback.send(
+                            result.map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
                     },
-                    AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(sender)) => {
-                        let result = Self::clear(&tx, &object_store)
+                    AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(callback)) => {
+                        let result = Self::clear(tx, &object_store)
                             .map_err(|error| BackendError::DbErr(format!("{error:?}")));
                         if let Err(error) = &result {
                             batch_error = Some(error.clone());
                         }
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            sender,
-                            result,
-                        );
-                        if batch_error.is_some() {
-                            break;
-                        }
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
                         callback,
                         key_range,
+                        index_name,
                     }) => {
-                        let result = Self::object_data_rows(&tx, &object_store, key_range, Some(1))
-                            .and_then(|mut rows| {
-                                rows.pop()
-                                    .map(|row| Self::decode_key(&row.key, "object data key decode"))
-                                    .transpose()
+                        let result = match index_name {
+                            Some(index_name) => shared::object_store_index_by_name(
+                                tx,
+                                object_store.id,
+                                &index_name,
+                                Self::missing_row,
+                            )
+                            .and_then(|index| match index {
+                                Some(index) => shared::get_index_key(tx, &index, key_range),
+                                None => Err(Self::missing_row("index lookup")),
                             })
-                            .map_err(|error| BackendError::DbErr(format!("{error:?}")));
-                        Self::enqueue_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            result,
-                        );
-                    },
-                    AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
-                        unreachable!("Should be handled above");
-                    },
-                    AsyncOperation::Schema(AsyncSchemaOperation::DeleteObjectStore {
-                        callback,
-                    }) => {
-                        let error = shared::delete_store(&tx, &request.store_name, |_| {
-                            Self::missing_row("object store lookup")
-                        })
-                        .err()
-                        .map(|error| BackendError::DbErr(format!("{error:?}")));
-                        batch_error = error.clone();
-                        Self::enqueue_schema_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            error,
+                            .and_then(|key| match key {
+                                Some(key) => Self::decode_key(&key, "index key decode").map(Some),
+                                None => Ok(None),
+                            }),
+                            None => Self::object_data_rows(tx, &object_store, key_range, Some(1))
+                                .and_then(|mut rows| {
+                                    rows.pop()
+                                        .map(|row| {
+                                            Self::decode_key(&row.key, "object data key decode")
+                                        })
+                                        .transpose()
+                                }),
+                        };
+                        let _ = callback.send(
+                            result.map_err(|error| BackendError::DbErr(format!("{error:?}"))),
                         );
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
@@ -739,106 +663,127 @@ impl KvsEngine for OhosRdbEngine {
                         key_path,
                         unique,
                         multi_entry,
+                        entries,
                     }) => {
-                        let error = shared::create_index(
-                            &tx,
+                        match shared::create_index(
+                            tx,
                             &request.store_name,
                             index_name,
                             key_path,
                             unique,
                             multi_entry,
+                            &entries,
                             |_| Self::missing_row("object store lookup"),
                             |err| err.into(),
-                        )
-                        .err()
-                        .map(|error| BackendError::DbErr(format!("{error:?}")));
-                        batch_error = error.clone();
-                        Self::enqueue_schema_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            error,
-                        );
+                        ) {
+                            Ok(CreateObjectResult::Constraint) => {
+                                let error = BackendError::Constraint;
+                                batch_error = Some(error.clone());
+                                let _ = callback.send(error);
+                            },
+                            Ok(_) => {},
+                            Err(error) => {
+                                let error = BackendError::DbErr(format!("{error:?}"));
+                                batch_error = Some(error.clone());
+                                let _ = callback.send(error);
+                            },
+                        }
+                    },
+                    AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
+                        unreachable!("Should be handled above");
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::DeleteIndex {
                         callback,
                         index_name,
                     }) => {
-                        let error =
-                            shared::delete_index(&tx, &request.store_name, index_name, |_| {
-                                Self::missing_row("object store lookup")
-                            })
-                            .err()
-                            .map(|error| BackendError::DbErr(format!("{error:?}")));
-                        batch_error = error.clone();
-                        Self::enqueue_schema_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            error,
-                        );
+                        match shared::delete_index(tx, &request.store_name, index_name, |_| {
+                            Self::missing_row("object store lookup")
+                        }) {
+                            Ok(_) => {},
+                            Err(error) => {
+                                let error = BackendError::DbErr(format!("{error:?}"));
+                                batch_error = Some(error.clone());
+                                let _ = callback.send(error);
+                            },
+                        }
+                    },
+                    AsyncOperation::Schema(AsyncSchemaOperation::DeleteObjectStore {
+                        callback,
+                    }) => {
+                        match shared::delete_store(tx, &request.store_name, |_| {
+                            Self::missing_row("object store lookup")
+                        }) {
+                            Ok(_) => {},
+                            Err(error) => {
+                                let error = BackendError::DbErr(format!("{error:?}"));
+                                batch_error = Some(error.clone());
+                                let _ = callback.send(error);
+                            },
+                        }
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::RenameIndex {
                         callback,
                         index_name,
                         new_name,
                     }) => {
-                        let error = shared::rename_index(
-                            &tx,
+                        match shared::rename_index(
+                            tx,
                             &request.store_name,
                             &index_name,
                             &new_name,
                             |_| Self::missing_row("object store lookup"),
-                        )
-                        .err()
-                        .map(|error| BackendError::DbErr(format!("{error:?}")));
-                        batch_error = error.clone();
-                        Self::enqueue_schema_result(
-                            &mut success_actions,
-                            &mut commit_error_actions,
-                            callback,
-                            error,
-                        );
+                        ) {
+                            Ok(_) => {},
+                            Err(error) => {
+                                let error = BackendError::DbErr(format!("{error:?}"));
+                                batch_error = Some(error.clone());
+                                let _ = callback.send(error);
+                            },
+                        }
                     },
+                }
+
+                if batch_error.is_some() {
+                    break;
                 }
             }
 
             if let Some(error) = batch_error {
-                for request in requests {
-                    Self::enqueue_operation_error(
-                        &mut success_actions,
-                        &mut commit_error_actions,
-                        request.operation,
-                        error.clone(),
-                    );
-                }
-                if let Err(rollback_error) = tx.rollback() {
+                if let Err(rollback_error) = transactions
+                    .remove(&transaction.id)
+                    .map(|tx| tx.rollback())
+                    .unwrap_or(Ok(()))
+                {
                     warn!("Failed to roll back IndexedDB transaction: {rollback_error:?}");
                 }
-                for action in commit_error_actions {
-                    action(error.clone());
+                for request in requests {
+                    request.operation.notify_error(error.clone());
                 }
-                on_complete();
-                return;
             }
-
-            match tx.commit() {
-                Ok(()) => {
-                    for action in success_actions {
-                        action();
-                    }
-                },
-                Err(error) => {
-                    warn!("Failed to commit IndexedDB transaction: {error:?}");
-                    let commit_error = BackendError::DbErr(format!("{error:?}"));
-                    for action in commit_error_actions {
-                        action(commit_error.clone());
-                    }
-                },
-            }
-
             on_complete();
         });
+    }
+
+    fn commit_transaction(&self, transaction: u64) -> Result<(), Self::Error> {
+        let mut transactions = self
+            .transactions
+            .lock()
+            .map_err(|_| Self::missing_row("OHOS RDB transaction state lock"))?;
+        match transactions.remove(&transaction) {
+            Some(tx) => tx.commit(),
+            None => Ok(()),
+        }
+    }
+
+    fn abort_transaction(&self, transaction: u64) -> Result<(), Self::Error> {
+        let mut transactions = self
+            .transactions
+            .lock()
+            .map_err(|_| Self::missing_row("OHOS RDB transaction state lock"))?;
+        match transactions.remove(&transaction) {
+            Some(tx) => tx.rollback(),
+            None => Ok(()),
+        }
     }
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
@@ -935,6 +880,7 @@ impl KvsEngine for OhosRdbEngine {
                     key_path,
                     unique,
                     multi_entry,
+                    &[],
                     |_| Self::missing_row("object store lookup"),
                     |err| err.into(),
                 )

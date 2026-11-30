@@ -2,8 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashSet;
+
 use storage_traits::indexeddb::{
-    CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType, KeyPath, PutItemResult,
+    CreateObjectResult, IndexedDBGetAllDirection, IndexedDBGetAllRecord, IndexedDBGetAllResult,
+    IndexedDBGetAllResultKind, IndexedDBIndex, IndexedDBIndexBackfillEntry, IndexedDBIndexEntry,
+    IndexedDBKeyRange, IndexedDBKeyType, KeyPath, PutItemResult,
 };
 
 use crate::client_storage_shared::StorageSqlTransaction;
@@ -32,6 +36,21 @@ pub(crate) struct ObjectStoreIndexModel {
 pub(crate) struct ObjectDataModel {
     pub object_store_id: i64,
     pub key: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IndexDataModel {
+    pub index_id: i64,
+    pub value: Vec<u8>,
+    pub object_store_id: i64,
+    pub object_data_key: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IndexRecordModel {
+    pub value: Vec<u8>,
+    pub object_data_key: Vec<u8>,
     pub data: Vec<u8>,
 }
 
@@ -328,6 +347,197 @@ pub(crate) fn set_key_generator_current_number<T: StorageSqlTransaction>(
     ensure_rows_affected(tx, 1, "key generator update", missing_row)
 }
 
+/// Replaces all index entries associated with one object store record.
+pub(crate) fn replace_index_entries<T: StorageSqlTransaction>(
+    tx: &T,
+    store: &ObjectStoreModel,
+    object_data_key: &[u8],
+    index_entries: &[IndexedDBIndexEntry],
+    missing_row: impl Fn(&'static str) -> T::Error + Copy,
+) -> Result<bool, T::Error> {
+    let mut values = T::new_values()?;
+    T::push_int(&mut values, store.id)?;
+    T::push_blob(&mut values, object_data_key)?;
+    tx.execute(
+        "DELETE FROM index_data WHERE object_store_id = ?1 AND object_data_key = ?2;",
+        &values,
+    )?;
+    tx.execute(
+        "DELETE FROM unique_index_data WHERE object_store_id = ?1 AND object_data_key = ?2;",
+        &values,
+    )?;
+
+    for entry in index_entries {
+        let Some(index) = object_store_index_by_name(tx, store.id, &entry.index_name, missing_row)?
+        else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        for key in &entry.keys {
+            let encoded_value = encoding::serialize(key);
+            if !seen.insert(encoded_value.clone()) {
+                continue;
+            }
+
+            if index.unique_index {
+                let mut exists_values = T::new_values()?;
+                T::push_int(&mut exists_values, index.id)?;
+                T::push_blob(&mut exists_values, &encoded_value)?;
+                if tx
+                    .query_optional_blob(
+                        "SELECT object_data_key FROM unique_index_data WHERE index_id = ?1 AND value = ?2 LIMIT 1;",
+                        &exists_values,
+                    )?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+
+                let mut insert_values = T::new_values()?;
+                T::push_int(&mut insert_values, index.id)?;
+                T::push_blob(&mut insert_values, &encoded_value)?;
+                T::push_int(&mut insert_values, store.id)?;
+                T::push_blob(&mut insert_values, object_data_key)?;
+                tx.execute(
+                    "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key) VALUES (?1, ?2, ?3, ?4);",
+                    &insert_values,
+                )?;
+            } else {
+                let mut insert_values = T::new_values()?;
+                T::push_int(&mut insert_values, index.id)?;
+                T::push_blob(&mut insert_values, &encoded_value)?;
+                T::push_blob(&mut insert_values, object_data_key)?;
+                T::push_int(&mut insert_values, store.id)?;
+                tx.execute(
+                    "INSERT INTO index_data (index_id, value, object_data_key, object_store_id) VALUES (?1, ?2, ?3, ?4);",
+                    &insert_values,
+                )?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn index_data_select_sql<T: StorageSqlTransaction>(
+    select_list: &str,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+    count: Option<u32>,
+    order_by_key: bool,
+) -> Result<(String, T::Values), T::Error> {
+    let mut values = T::new_values()?;
+    T::push_int(&mut values, index.id)?;
+    let range_clause = build_column_range_clause::<T>(key_range, &mut values, 2, "value")?;
+
+    let table = if index.unique_index {
+        "unique_index_data"
+    } else {
+        "index_data"
+    };
+    let mut sql =
+        format!("SELECT {select_list} FROM {table} WHERE index_id = ?1 AND {range_clause}");
+    if order_by_key {
+        sql.push_str(" ORDER BY value ASC, object_data_key ASC");
+    }
+    if let Some(count) = count {
+        if count != 0 {
+            T::push_int(&mut values, count as i64)?;
+            sql.push_str(&format!(" LIMIT ?{}", T::value_count(&values)?));
+        }
+    }
+
+    sql.push(';');
+    Ok((sql, values))
+}
+
+pub(crate) fn index_record_select_sql<T: StorageSqlTransaction>(
+    select_list: &str,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+    count: Option<u32>,
+) -> Result<(String, T::Values), T::Error> {
+    let mut values = T::new_values()?;
+    T::push_int(&mut values, index.id)?;
+    let range_clause = build_column_range_clause::<T>(key_range, &mut values, 2, "value")?;
+
+    let table = if index.unique_index {
+        "unique_index_data"
+    } else {
+        "index_data"
+    };
+    let mut sql = format!(
+        "SELECT {select_list} FROM {table} \
+         JOIN object_data ON object_data.object_store_id = {table}.object_store_id \
+         AND object_data.key = {table}.object_data_key \
+         WHERE {table}.index_id = ?1 AND {range_clause}"
+    );
+    sql.push_str(" ORDER BY value ASC, object_data_key ASC");
+    if let Some(count) = count {
+        if count != 0 {
+            T::push_int(&mut values, count as i64)?;
+            sql.push_str(&format!(" LIMIT ?{}", T::value_count(&values)?));
+        }
+    }
+    sql.push(';');
+    Ok((sql, values))
+}
+
+fn check_unique_index_entries<T: StorageSqlTransaction>(
+    tx: &T,
+    store: &ObjectStoreModel,
+    object_data_key: &[u8],
+    index_entries: &[IndexedDBIndexEntry],
+    missing_row: impl Fn(&'static str) -> T::Error + Copy,
+) -> Result<bool, T::Error> {
+    for entry in index_entries {
+        let Some(index) = object_store_index_by_name(tx, store.id, &entry.index_name, missing_row)?
+        else {
+            continue;
+        };
+        if !index.unique_index {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for key in &entry.keys {
+            let encoded_value = encoding::serialize(key);
+            if !seen.insert(encoded_value.clone()) {
+                continue;
+            }
+            let mut values = T::new_values()?;
+            T::push_int(&mut values, index.id)?;
+            T::push_blob(&mut values, &encoded_value)?;
+            T::push_blob(&mut values, object_data_key)?;
+            if tx
+                .query_optional_blob(
+                    "SELECT object_data_key FROM unique_index_data WHERE index_id = ?1 AND value = ?2 AND object_data_key != ?3 LIMIT 1;",
+                    &values,
+                )?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn delete_index_entries<T: StorageSqlTransaction>(
+    tx: &T,
+    store: &ObjectStoreModel,
+    key_range: IndexedDBKeyRange,
+) -> Result<(), T::Error> {
+    for table in ["index_data", "unique_index_data"] {
+        let mut values = T::new_values()?;
+        T::push_int(&mut values, store.id)?;
+        let range_clause = build_range_clause::<T>(key_range.clone(), &mut values, 2)?;
+        let sql = format!(
+            "DELETE FROM {table} WHERE object_store_id = ?1 AND object_data_key IN (SELECT key FROM object_data WHERE object_store_id = ?1 AND {range_clause});"
+        );
+        tx.execute(&sql, &values)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn key_path<T: StorageSqlTransaction>(
     tx: &T,
     store_name: &str,
@@ -406,6 +616,7 @@ pub(crate) fn create_index<T: StorageSqlTransaction>(
     key_path: KeyPath,
     unique: bool,
     multi_entry: bool,
+    entries: &[IndexedDBIndexBackfillEntry],
     missing_row: impl Fn(&'static str) -> T::Error + Copy,
     map_key_path_error: impl Fn(postcard::Error) -> T::Error + Copy,
 ) -> Result<CreateObjectResult, T::Error> {
@@ -421,6 +632,49 @@ pub(crate) fn create_index<T: StorageSqlTransaction>(
     T::push_int(&mut values, unique as i64)?;
     T::push_int(&mut values, multi_entry as i64)?;
     tx.execute("INSERT INTO object_store_index (object_store_id, name, key_path, unique_index, multi_entry_index) VALUES (?1, ?2, ?3, ?4, ?5);", &values)?;
+
+    let index = object_store_index_by_name_required(tx, object_store.id, &index_name, missing_row)?;
+    for entry in entries {
+        let mut seen = HashSet::new();
+        for key in &entry.keys {
+            let encoded_value = encoding::serialize(key);
+            if !seen.insert(encoded_value.clone()) {
+                continue;
+            }
+            if index.unique_index {
+                let mut exists_values = T::new_values()?;
+                T::push_int(&mut exists_values, index.id)?;
+                T::push_blob(&mut exists_values, &encoded_value)?;
+                if tx
+                    .query_optional_blob(
+                        "SELECT object_data_key FROM unique_index_data WHERE index_id = ?1 AND value = ?2 LIMIT 1;",
+                        &exists_values,
+                    )?
+                    .is_some()
+                {
+                    return Ok(CreateObjectResult::Constraint);
+                }
+            }
+            let mut values = T::new_values()?;
+            T::push_int(&mut values, index.id)?;
+            T::push_blob(&mut values, &encoded_value)?;
+            T::push_int(&mut values, object_store.id)?;
+            let object_data_key = encoding::serialize(&entry.object_data_key);
+            T::push_blob(&mut values, &object_data_key)?;
+            if index.unique_index {
+                tx.execute(
+                    "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key) VALUES (?1, ?2, ?3, ?4);",
+                    &values,
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO index_data (index_id, value, object_store_id, object_data_key) VALUES (?1, ?2, ?3, ?4);",
+                    &values,
+                )?;
+            }
+        }
+    }
+
     Ok(CreateObjectResult::Created)
 }
 
@@ -450,6 +704,17 @@ pub(crate) fn delete_index<T: StorageSqlTransaction>(
     missing_row: impl Fn(&'static str) -> T::Error + Copy,
 ) -> Result<(), T::Error> {
     let object_store = object_store_by_name_required(tx, store_name, missing_row)?;
+    let Some(index) = object_store_index_by_name(tx, object_store.id, &index_name, missing_row)?
+    else {
+        return Ok(());
+    };
+    let mut values = T::new_values()?;
+    T::push_int(&mut values, index.id)?;
+    tx.execute("DELETE FROM index_data WHERE index_id = ?1;", &values)?;
+    tx.execute(
+        "DELETE FROM unique_index_data WHERE index_id = ?1;",
+        &values,
+    )?;
     let mut values = T::new_values()?;
     T::push_text(&mut values, &index_name)?;
     T::push_int(&mut values, object_store.id)?;
@@ -492,10 +757,19 @@ fn build_range_clause<T: StorageSqlTransaction>(
     values: &mut T::Values,
     next_index: usize,
 ) -> Result<String, T::Error> {
+    build_column_range_clause::<T>(range, values, next_index, "key")
+}
+
+fn build_column_range_clause<T: StorageSqlTransaction>(
+    range: IndexedDBKeyRange,
+    values: &mut T::Values,
+    next_index: usize,
+    column: &str,
+) -> Result<String, T::Error> {
     if let Some(singleton) = range.as_singleton() {
         let encoded = encoding::serialize(singleton);
         T::push_blob(values, &encoded)?;
-        return Ok(format!("key = ?{next_index}"));
+        return Ok(format!("{column} = ?{next_index}"));
     }
 
     let mut clauses = Vec::new();
@@ -505,7 +779,7 @@ fn build_range_clause<T: StorageSqlTransaction>(
         let encoded = encoding::serialize(upper);
         T::push_blob(values, &encoded)?;
         clauses.push(format!(
-            "key {} ?{index}",
+            "{column} {} ?{index}",
             if range.upper_open { "<" } else { "<=" }
         ));
         index += 1;
@@ -515,7 +789,7 @@ fn build_range_clause<T: StorageSqlTransaction>(
         let encoded = encoding::serialize(lower);
         T::push_blob(values, &encoded)?;
         clauses.push(format!(
-            "key {} ?{index}",
+            "{column} {} ?{index}",
             if range.lower_open { ">" } else { ">=" }
         ));
     }
@@ -545,8 +819,10 @@ pub(crate) fn object_data_select_sql<T: StorageSqlTransaction>(
         sql.push_str(" ORDER BY key ASC");
     }
     if let Some(count) = count {
-        T::push_int(&mut values, count as i64)?;
-        sql.push_str(&format!(" LIMIT ?{}", T::value_count(&values)?));
+        if count != 0 {
+            T::push_int(&mut values, count as i64)?;
+            sql.push_str(&format!(" LIMIT ?{}", T::value_count(&values)?));
+        }
     }
     sql.push(';');
 
@@ -559,10 +835,16 @@ pub(crate) fn put_item<T: StorageSqlTransaction>(
     key: IndexedDBKeyType,
     value: Vec<u8>,
     should_overwrite: bool,
+    index_entries: &[IndexedDBIndexEntry],
     key_generator_current_number: Option<i64>,
+    missing_row: impl Fn(&'static str) -> T::Error + Copy,
 ) -> Result<PutItemResult, T::Error> {
     let no_overwrite = !should_overwrite;
     let serialized_key: Vec<u8> = encoding::serialize(&key);
+
+    if !check_unique_index_entries(tx, store, &serialized_key, index_entries, missing_row)? {
+        return Ok(PutItemResult::Constraint);
+    }
 
     let mut exists_args = T::new_values()?;
     T::push_int(&mut exists_args, store.id)?;
@@ -595,6 +877,10 @@ pub(crate) fn put_item<T: StorageSqlTransaction>(
         )?;
     }
 
+    if !replace_index_entries(tx, store, &serialized_key, index_entries, missing_row)? {
+        return Ok(PutItemResult::Constraint);
+    }
+
     if let Some(next_key_generator_current_number) = key_generator_current_number {
         let mut update_args = T::new_values()?;
         T::push_int(&mut update_args, next_key_generator_current_number)?;
@@ -613,6 +899,7 @@ pub(crate) fn delete_item<T: StorageSqlTransaction>(
     store: &ObjectStoreModel,
     key_range: IndexedDBKeyRange,
 ) -> Result<(), T::Error> {
+    delete_index_entries(tx, store, key_range.clone())?;
     let mut values = T::new_values()?;
     T::push_int(&mut values, store.id)?;
     let range_clause = build_range_clause::<T>(key_range, &mut values, 2)?;
@@ -626,6 +913,14 @@ pub(crate) fn clear<T: StorageSqlTransaction>(
 ) -> Result<(), T::Error> {
     let mut values = T::new_values()?;
     T::push_int(&mut values, store.id)?;
+    tx.execute(
+        "DELETE FROM index_data WHERE object_store_id = ?1;",
+        &values,
+    )?;
+    tx.execute(
+        "DELETE FROM unique_index_data WHERE object_store_id = ?1;",
+        &values,
+    )?;
     tx.execute(
         "DELETE FROM object_data WHERE object_store_id = ?1;",
         &values,
@@ -642,6 +937,171 @@ pub(crate) fn count<T: StorageSqlTransaction>(
     let range_clause = build_range_clause::<T>(key_range, &mut values, 2)?;
     let sql =
         format!("SELECT COUNT(*) FROM object_data WHERE object_store_id = ?1 AND {range_clause};");
+    tx.query_optional_i64(&sql, &values)
+        .map(|count| count.unwrap_or_default() as usize)
+}
+
+pub(crate) fn get_all_records<T: StorageSqlTransaction>(
+    tx: &T,
+    store: &ObjectStoreModel,
+    key_range: IndexedDBKeyRange,
+    count: Option<u32>,
+    index_name: Option<&str>,
+    direction: IndexedDBGetAllDirection,
+    primary_key_is_key: bool,
+    result_kind: IndexedDBGetAllResultKind,
+    missing_row: impl Fn(&'static str) -> T::Error + Copy,
+) -> Result<IndexedDBGetAllResult, T::Error> {
+    let mut records = match index_name {
+        Some(index_name) => {
+            let index = object_store_index_by_name_required(tx, store.id, index_name, missing_row)?;
+            let index_records = get_index_records(tx, &index, key_range)?;
+            index_records
+                .into_iter()
+                .map(|record| {
+                    Ok(IndexedDBGetAllRecord {
+                        key: encoding::deserialize(&record.value)
+                            .ok_or_else(|| missing_row("index_data.value decode"))?,
+                        primary_key: encoding::deserialize(&record.object_data_key)
+                            .ok_or_else(|| missing_row("index_data.object_data_key decode"))?,
+                        value: record.data,
+                    })
+                })
+                .collect::<Result<Vec<_>, T::Error>>()?
+        },
+        None => {
+            let (sql, values) =
+                object_data_select_sql::<T>("key, data", store.id, key_range, None, true)?;
+            let mut records = Vec::new();
+            tx.for_each_pair(&sql, &values, |key, data| {
+                let key = encoding::deserialize(&key)
+                    .ok_or_else(|| missing_row("object_data.key decode"))?;
+                records.push(IndexedDBGetAllRecord {
+                    key: key.clone(),
+                    primary_key: key,
+                    value: data,
+                });
+                Ok(())
+            })?;
+            records
+        },
+    };
+
+    if primary_key_is_key {
+        for record in &mut records {
+            record.primary_key = record.key.clone();
+        }
+    }
+
+    if matches!(
+        direction,
+        IndexedDBGetAllDirection::NextUnique | IndexedDBGetAllDirection::PrevUnique
+    ) {
+        let mut seen = HashSet::new();
+        records.retain(|record| seen.insert(encoding::serialize(&record.key)));
+    }
+
+    if matches!(
+        direction,
+        IndexedDBGetAllDirection::Prev | IndexedDBGetAllDirection::PrevUnique
+    ) {
+        records.reverse();
+    }
+
+    if let Some(count) = count &&
+        count != 0
+    {
+        records.truncate(count as usize);
+    }
+
+    Ok(match result_kind {
+        IndexedDBGetAllResultKind::Values => {
+            IndexedDBGetAllResult::Values(records.into_iter().map(|record| record.value).collect())
+        },
+        IndexedDBGetAllResultKind::Keys => IndexedDBGetAllResult::Keys(
+            records
+                .into_iter()
+                .map(|record| record.primary_key)
+                .collect(),
+        ),
+        IndexedDBGetAllResultKind::Records => IndexedDBGetAllResult::Records(records),
+    })
+}
+
+pub(crate) fn get_index_item<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+) -> Result<Option<Vec<u8>>, T::Error> {
+    let (sql, values) =
+        index_record_select_sql::<T>("object_data.data", index, key_range, Some(1))?;
+    tx.query_optional_blob(&sql, &values)
+}
+
+pub(crate) fn get_index_key<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+) -> Result<Option<Vec<u8>>, T::Error> {
+    let (sql, values) = index_record_select_sql::<T>("object_data_key", index, key_range, Some(1))?;
+    tx.query_optional_blob(&sql, &values)
+}
+
+pub(crate) fn get_index_all_items<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+    count: Option<u32>,
+) -> Result<Vec<Vec<u8>>, T::Error> {
+    let (sql, values) = index_record_select_sql::<T>("object_data.data", index, key_range, count)?;
+    let mut items = Vec::new();
+    tx.for_each_blob(&sql, &values, |item| {
+        items.push(item);
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+pub(crate) fn get_index_all_keys<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+    count: Option<u32>,
+) -> Result<Vec<Vec<u8>>, T::Error> {
+    let (sql, values) = index_record_select_sql::<T>("object_data_key", index, key_range, count)?;
+    let mut keys = Vec::new();
+    tx.for_each_blob(&sql, &values, |key| {
+        keys.push(key);
+        Ok(())
+    })?;
+    Ok(keys)
+}
+
+pub(crate) fn get_index_records<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+) -> Result<Vec<IndexRecordModel>, T::Error> {
+    let (sql, values) =
+        index_record_select_sql::<T>("value, object_data_key, data", index, key_range, None)?;
+    let mut records = Vec::new();
+    tx.for_each_record(&sql, &values, |value, object_data_key, data| {
+        records.push(IndexRecordModel {
+            value,
+            object_data_key,
+            data,
+        });
+        Ok(())
+    })?;
+    Ok(records)
+}
+
+pub(crate) fn count_index<T: StorageSqlTransaction>(
+    tx: &T,
+    index: &ObjectStoreIndexModel,
+    key_range: IndexedDBKeyRange,
+) -> Result<usize, T::Error> {
+    let (sql, values) = index_data_select_sql::<T>("COUNT(*)", index, key_range, None, false)?;
     tx.query_optional_i64(&sql, &values)
         .map(|count| count.unwrap_or_default() as usize)
 }
