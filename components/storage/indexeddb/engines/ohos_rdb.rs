@@ -269,6 +269,12 @@ impl OhosRdbEngine {
                     callback,
                     Err(error),
                 ),
+                AsyncReadOnlyOperation::GetAllRecords { callback, .. } => Self::enqueue_result(
+                    success_actions,
+                    commit_error_actions,
+                    callback,
+                    Err(error),
+                ),
             },
             AsyncOperation::ReadWrite(operation) => match operation {
                 AsyncReadWriteOperation::PutItem { callback, .. } => Self::enqueue_result(
@@ -655,6 +661,10 @@ impl KvsEngine for OhosRdbEngine {
                         );
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+                        callback,
+                        key_range,
+                    }) |
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
                         callback,
                         key_range,
                     }) => {

@@ -820,3 +820,92 @@ pub(crate) fn extract_key(
     // Step 5. Return key.
     Ok(ExtractionResult::Key(key))
 }
+
+/// Whether `value` is an object that can be a key or key range rather than
+/// an options dictionary.
+#[expect(unsafe_code)]
+#[allow(unused_unsafe)]
+pub(crate) fn is_key_object(cx: &mut JSContext, value: HandleValue) -> Result<bool, Error> {
+    if !value.is_object() {
+        return Ok(false);
+    }
+    if root_from_handlevalue::<IDBKeyRange>(cx, value).is_ok() {
+        return Ok(true);
+    }
+    rooted!(&in(cx) let object = value.to_object());
+    let mut is_date = false;
+    if unsafe { !ObjectIsDate(cx, object.handle(), &mut is_date) } {
+        return Err(Error::JSFailed);
+    }
+    if is_date ||
+        unsafe { IsArrayBufferObject(*object) || JS_IsArrayBufferViewObject(*object) }
+    {
+        return Ok(true);
+    }
+    let mut is_array = false;
+    if unsafe { !IsArrayObject(cx, value, &mut is_array) } {
+        return Err(Error::JSFailed);
+    }
+    Ok(is_array)
+}
+
+/// The index keys of `value` for `key_path`, honoring `multi_entry`.
+///
+/// Returns an empty list when the key path does not resolve to a value or the
+/// value cannot be converted to a key; such records are not indexed.
+#[expect(unsafe_code)]
+#[allow(unused_unsafe)]
+pub(crate) fn extract_index_keys(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &KeyPath,
+    multi_entry: bool,
+) -> Result<Vec<IndexedDBKeyType>, Error> {
+    rooted!(&in(cx) let mut r = UndefinedValue());
+    if let EvaluationResult::Failure =
+        evaluate_key_path_on_value(cx, value, key_path, r.handle_mut())?
+    {
+        return Ok(Vec::new());
+    }
+
+    if !multi_entry {
+        return Ok(match convert_value_to_key(cx, r.handle(), None)? {
+            ConversionResult::Valid(key) => vec![key],
+            ConversionResult::Invalid => Vec::new(),
+        });
+    }
+
+    let mut is_array = false;
+    if unsafe { !IsArrayObject(cx, r.handle(), &mut is_array) } {
+        return Err(Error::JSFailed);
+    }
+    if !is_array {
+        return Ok(match convert_value_to_key(cx, r.handle(), None)? {
+            ConversionResult::Valid(key) => vec![key],
+            ConversionResult::Invalid => Vec::new(),
+        });
+    }
+
+    rooted!(&in(cx) let object = r.to_object());
+    let mut len = 0;
+    if unsafe { !GetArrayLength(cx, object.handle(), &mut len) } {
+        return Err(Error::JSFailed);
+    }
+    let mut keys: Vec<IndexedDBKeyType> = Vec::new();
+    for index in 0..len {
+        rooted!(&in(cx) let mut id: PropertyKey);
+        if unsafe { !JS_IndexToId(cx, index, id.handle_mut()) } {
+            return Err(Error::JSFailed);
+        }
+        rooted!(&in(cx) let mut entry = UndefinedValue());
+        if unsafe { !JS_GetPropertyById(cx, object.handle(), id.handle(), entry.handle_mut()) } {
+            return Err(Error::JSFailed);
+        }
+        if let ConversionResult::Valid(key) = convert_value_to_key(cx, entry.handle(), None)? &&
+            !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}

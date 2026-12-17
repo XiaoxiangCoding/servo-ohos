@@ -651,6 +651,10 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
                         key_range,
+                    }) |
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                        callback,
+                        key_range,
                     }) => {
                         let _ = callback.send(
                             Self::get_all_records(&connection, object_store, key_range)

@@ -13,9 +13,10 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
-use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation};
+use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation, IndexedDBKeyRange};
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+use crate::dom::bindings::codegen::Bindings::IDBRecordBinding::IDBGetAllOptions;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -24,7 +25,9 @@ use crate::dom::idbobjectstore::KeyPath;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
+use crate::dom::indexeddb::idbrequest::{
+    IDBRequest, IndexQueryKind, IndexQueryParam, parse_get_all_arguments, parse_get_all_options,
+};
 use crate::dom::indexeddb::key::convert_value_to_key_range;
 
 #[dom_struct]
@@ -154,9 +157,9 @@ impl IDBIndex {
             count: None,
         };
 
-        IDBRequest::execute_async(
+        IDBRequest::execute_async_for_index(
             cx,
-            &self.object_store,
+            self,
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
@@ -165,8 +168,54 @@ impl IDBIndex {
             },
             None,
             Some(iteration_param),
+            None,
         )
         .inspect(|request| cursor.set_request(request))
+    }
+
+    fn check_usable(&self) -> Fallible<()> {
+        self.verify_not_deleted()?;
+        let transaction = self.object_store.transaction();
+        if !transaction.is_active() || !transaction.is_usable() {
+            return Err(Error::TransactionInactive(Some(
+                "Transaction is not active".to_owned(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs a query against the index by scanning the object store and evaluating
+    /// the index key path on each record.
+    fn execute_query(
+        &self,
+        cx: &mut JSContext,
+        range: IndexedDBKeyRange,
+        count: Option<u32>,
+        direction: IDBCursorDirection,
+        kind: IndexQueryKind,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        let index_query = IndexQueryParam {
+            key_path: Some(self.key_path.clone().into()),
+            multi_entry: self.multi_entry,
+            range,
+            count,
+            direction,
+            kind,
+        };
+
+        IDBRequest::execute_async_for_index(
+            cx,
+            self,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllRecords {
+                    callback,
+                    key_range: IndexedDBKeyRange::default(),
+                })
+            },
+            None,
+            None,
+            Some(index_query),
+        )
     }
 }
 
@@ -256,6 +305,92 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
                 sequence.to_jsval(cx, retval);
             },
         }
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-get>
+    fn Get(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let range = convert_value_to_key_range(cx, query, Some(true))?;
+        self.execute_query(cx, range, None, IDBCursorDirection::Next, IndexQueryKind::Get)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getkey>
+    fn GetKey(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let range = convert_value_to_key_range(cx, query, Some(true))?;
+        self.execute_query(
+            cx,
+            range,
+            None,
+            IDBCursorDirection::Next,
+            IndexQueryKind::GetKey,
+        )
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getall>
+    fn GetAll(
+        &self,
+        cx: &mut JSContext,
+        query_or_options: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let parsed = parse_get_all_arguments(cx, query_or_options, count)?;
+        self.execute_query(
+            cx,
+            parsed.range,
+            parsed.count,
+            parsed.direction,
+            IndexQueryKind::GetAll,
+        )
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getallkeys>
+    fn GetAllKeys(
+        &self,
+        cx: &mut JSContext,
+        query_or_options: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let parsed = parse_get_all_arguments(cx, query_or_options, count)?;
+        self.execute_query(
+            cx,
+            parsed.range,
+            parsed.count,
+            parsed.direction,
+            IndexQueryKind::GetAllKeys,
+        )
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getallrecords>
+    fn GetAllRecords(
+        &self,
+        cx: &mut JSContext,
+        options: &IDBGetAllOptions,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let parsed = parse_get_all_options(cx, options)?;
+        self.execute_query(
+            cx,
+            parsed.range,
+            parsed.count,
+            parsed.direction,
+            IndexQueryKind::GetAllRecords,
+        )
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-count>
+    fn Count(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.check_usable()?;
+        let range = convert_value_to_key_range(cx, query, None)?;
+        self.execute_query(
+            cx,
+            range,
+            None,
+            IDBCursorDirection::Next,
+            IndexQueryKind::Count,
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-opencursor>
